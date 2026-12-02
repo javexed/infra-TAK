@@ -61,7 +61,12 @@ gd_is_container() { [ "$GD_TAK_MODE" = "container" ]; }
 # `nc -z host port` exited 127 on every call there — a false "port down" that drove
 # an endless LDAP-recreate loop on Rocky. bash /dev/tcp is a builtin, identical on
 # Ubuntu / RHEL / ARM. Usage: gd_tcp_up 127.0.0.1 389  -> rc 0 if accepting connects.
-gd_tcp_up() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+# The host and port are checked first: they go into a `bash -c` string, and some come
+# from CoreConfig (natsURL, the JDBC URL), which the tak user can write.
+gd_tcp_up() {
+  [[ "$1" =~ ^[A-Za-z0-9.:_-]{1,253}$ && "$2" =~ ^[0-9]{1,5}$ ]] || return 1
+  timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null
+}
 
 # v10.1.55 (W5): does the Authentik LDAP outpost actually RESOLVE GROUPS?
 #
@@ -384,9 +389,22 @@ PY
   unset _gd_crole _gd_ccomp _gd_cprim _gd_cign _gd_cnats
 fi
 
-# gd_cluster_element -> TAK's <cluster ...> start tag from CoreConfig, or nothing.
+# gd_cluster_element -> TAK's <cluster ...> start tag from CoreConfig, on one line, or
+# nothing. Outside comments (a commented-out example is not the configuration), and the
+# tag may span lines. The same as cluster_element() in tak-health-endpoint.py, so the
+# watches and /health always agree on whether this is a cluster member.
 gd_cluster_element() {
-  grep -o '<cluster [^>]*>' "$GD_CORECONFIG" 2>/dev/null | head -1
+  python3 - "$GD_CORECONFIG" <<'PY' 2>/dev/null
+import re, sys
+try:
+    text = open(sys.argv[1], errors="replace").read()
+except Exception:
+    sys.exit(0)
+text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+m = re.search(r"<cluster\s[^>]*>", text)
+if m:
+    print(" ".join(m.group(0).split()))
+PY
 }
 
 # gd_cluster_mode -> 0 when this native TAK Server is a cluster member off Kubernetes.
@@ -406,9 +424,12 @@ gd_nats_endpoints() {
     printf '%s\n' $GD_CLUSTER_NATS | sed 's/:/ /'
     return
   fi
+  # Only names and addresses go on: CoreConfig is the tak user's to write, and these
+  # end up in gd_tcp_up (same rule as cluster.json's "nats").
   gd_cluster_element | grep -oP 'natsURL="\K[^"]*' | tr ',' '\n' \
     | sed -nE 's#^[[:space:]]*[a-z]+://([^@/]*@)?(\[[^]]*\]|[^:/[:space:]]+)(:([0-9]+))?.*#\2 \4#p' \
-    | awk '{ print $1, ($2 == "" ? 4222 : $2) }'
+    | awk '{ print $1, ($2 == "" ? 4222 : $2) }' \
+    | grep -E '^[A-Za-z0-9.-]{1,253} [0-9]{1,5}$'
 }
 
 # gd_cluster_has <component> -> 0 when this member runs that component.
@@ -446,6 +467,14 @@ gd_cluster_wait_config() {
 # Neither wait is fatal: after 5 minutes the rest start anyway (and log why).
 gd_cluster_start() {
   local _c _mark _i
+  # This host's Ignite server (cluster.json "ignite_unit") first: TAK's processes are its
+  # clients. At boot it may still be starting.
+  if [ -n "$GD_CLUSTER_IGNITE_UNIT" ]; then
+    for _i in $(seq 1 24); do
+      systemctl is-active --quiet "$GD_CLUSTER_IGNITE_UNIT" && break
+      sleep 5
+    done
+  fi
   if [[ " $* " == *" config "* ]]; then
     _mark=$(cat /opt/tak/logs/takserver-config.log 2>/dev/null | wc -l)
     systemctl start takserver-config

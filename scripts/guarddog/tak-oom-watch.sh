@@ -102,7 +102,9 @@ Consider reviewing Data Retention settings in TAK Server UI.
     # stop and start so the post-restart OOM check comes up clean.
     gd_tak_stop
     sleep 2
-    gd_is_container || pkill -9 -u tak 2>/dev/null || true
+    # A cluster member's gd_tak_stop already killed what is left of its own components'
+    # JVMs, and only those: an Ignite server can run as tak beside them.
+    gd_is_container || gd_cluster_mode || pkill -9 -u tak 2>/dev/null || true
     sleep 1
     rm -rf /opt/tak/work
     # TAK writes to a new file on startup; rotate ONLY the log(s) that tripped and

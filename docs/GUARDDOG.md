@@ -83,6 +83,14 @@ on every member of a working cluster. Now, on a member:
   config first and the rest once it reports started; on a secondary, messaging only once
   the primary's 8443 answers. Only those JVMs are killed, never everything the `tak` user
   runs (a standalone Ignite server may run as `tak`).
+- At boot, `takserver.service` skips itself (a drop-in, `cluster-member.conf`, with an
+  `ExecCondition` on `tak-cluster-start.sh condition`; the unit shows as skipped, not failed): Guard Dog's own
+  `tak-post-start.service` wants it, and it would start config, messaging and api at once,
+  and a config service on a secondary. `tak-cluster-start.service` starts this member's
+  components instead, in the order above, after this host's Ignite server
+  (`"ignite_unit"`) is up. Both are installed everywhere and change nothing on a single
+  server. infra-TAK's own Update still works on a member made standalone first: the
+  condition reads CoreConfig at every start.
 
 Which components a member runs is the deployment's to say, in `/etc/takguard/cluster.json`
 (root-owned; infra-TAK never writes it). Without it a member is taken to run messaging and
@@ -98,12 +106,16 @@ api only, so Guard Dog never starts a config service where there should be none.
 Installed on every box; it does nothing unless the box is a cluster member. Its verdict is
 in `/var/lib/takguard/cluster-state.json` and at `http://<member>:8080/cluster`.
 
+Use an odd number of members (3, 5). With an even number, a split into two halves leaves
+each side exactly half: both fail the quorum and drain, and no member serves through the
+load balancer until the split heals.
+
 | Check | Signal | On failure |
 |---|---|---|
 | **Quorum** | How many of the NATS servers in CoreConfig's `natsURL` (one per TAK host) accept a connection from this host | Fewer than half, 2 checks in a row: `/health` answers **503** so the load balancer moves this host's clients to the majority side; alert. **TAK is not stopped.** Enforced only with 3 or more members: with 2, both sides of any split are a minority. Reaching none at all is a NATS outage, not a split, and never fails it. |
 | **NATS link** | messaging's JVM has an established connection to a NATS port | None while a NATS server is reachable: `/health` 503 from the 2nd check, **restart `takserver-messaging`** at the 3rd (TAK's NATS client gives up for good after about two minutes without a server and does not reconnect; CoT between hosts then stays dead while CoT on each host keeps working). No NATS server reachable at all: alert only. |
-| **Grid** (only when `cluster.json` names `"ignite_unit"`, this host's Ignite server unit) | Servers in that unit's latest Ignite `Topology snapshot` | Half the members or fewer while this host reaches a majority, 2 checks in a row: `/health` 503, **restart the Ignite server, wait for it to join, then restart this member's TAK components**. Ignite never merges the grids a split leaves behind: without this, a host cut off for a couple of minutes stays in a grid of its own after the network heals, and CoT between it and the others stays dead. The majority side never sees this. |
-| **Same users** | A digest of this host's `UserAuthenticationFile.xml` (names, groups, roles, certificates, password hashes; not layout or order), compared with the other members' at `/cluster` | Differs from every member that answers, 3 checks in a row: **alert only**. |
+| **Grid** (only when `cluster.json` names `"ignite_unit"`, this host's Ignite server unit) | Servers in that unit's latest Ignite `Topology snapshot` | Fewer than half the members while this host reaches a majority, 2 checks in a row: `/health` 503, **restart the Ignite server, wait for it to join, then restart this member's TAK components**. Ignite never merges the grids a split leaves behind: without this, a host cut off for a couple of minutes stays in a grid of its own after the network heals, and CoT between it and the others stays dead. The majority side never sees this. |
+| **Same users** | A digest of this host's `UserAuthenticationFile.xml` (names, groups, roles, certificates, password hashes; not layout or order), compared with the other members' at `/cluster` | Differs from every member that answers, 3 checks in a row: **alert only**. When no other member answers, the state says `"users": "unknown"`: the members need port 8080 from each other (Guard Dog's own firewall rule admits only the console and the load balancers you allow). |
 
 Restarts follow the rules above: 15 minutes after boot, 10 after TAK started, 15 between
 restarts, the shared lock and the cap of 3 a day; none while this host is in the minority.
@@ -123,7 +135,7 @@ every member before its messaging starts.
 monitor. A state older than 3 minutes (the monitor stopped, or never ran) is ignored, never
 counted as a failure: a stalled monitor must not take every member out of a load balancer
 at once. A load balancer in front of the members should check `http://<member>:8080/health`
-(allow port 8080 from the load balancers).
+(allow port 8080 from the load balancers, and from the other members for the user check).
 
 ## Health endpoint
 

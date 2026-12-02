@@ -15,7 +15,9 @@
 #    TAK is NOT stopped: when the split heals the host is healthy again in a minute.
 #    Reaching none at all is a NATS outage, not a split, and never fails the quorum.
 #    Only enforced with 3 or more members. With 2, each side of any split is a minority,
-#    and enforcing it would drain both: the state says so (quorum_enforced=false).
+#    and enforcing it would drain both: the state says so (quorum_enforced=false). Use an
+#    odd number of members: with an even number, a split into two halves leaves both in
+#    the minority, and both drain.
 #
 # 2. IS THIS HOST'S MESSAGING STILL ON NATS?  TAK's NATS client (jnats) gives up after
 #    about two minutes without a server and closes the connection for good. Measured:
@@ -31,7 +33,7 @@
 #    on as a grid of one (servers=1) and the other two as a grid of two, and after the
 #    network healed it stayed that way: NATS reconnected, quorum and /health were fine, and
 #    CoT between host-3 and the others stayed dead. Here: the server count in the unit's
-#    latest "Topology snapshot" line is half the members or less, while this host reaches
+#    latest "Topology snapshot" line is less than half the members, while this host reaches
 #    a majority of them (the network is fine), 2 checks in a row -> /health 503, restart
 #    the Ignite server, wait for it to join, then restart this member's TAK components
 #    (its TAK processes are clients of the grid it left). The majority side never sees
@@ -201,7 +203,9 @@ if [ -n "$GD_CLUSTER_IGNITE_UNIT" ] && [ "$QUORUM_ENFORCED" = true ] \
   if [ -n "$_n" ]; then
     GRID_SERVERS=$_n
     # Judged only while this host reaches a majority: in a split, the split is the problem.
-    if [ $((_n * 2)) -le "$MEMBERS" ] && [ "$REACHABLE" -gt 0 ] && [ $((REACHABLE * 2)) -gt "$MEMBERS" ]; then
+    # A strict minority: with an even number of members, two halves are each exactly
+    # half, and restarting both would gain nothing (use an odd number, see GUARDDOG.md).
+    if [ $((_n * 2)) -lt "$MEMBERS" ] && [ "$REACHABLE" -gt 0 ] && [ $((REACHABLE * 2)) -gt "$MEMBERS" ]; then
       [ "$(_count "$GRID_BAD" up)" -ge "$GRID_CHECKS" ] && GRID_OK=false
     else
       _count "$GRID_BAD" reset >/dev/null
@@ -231,12 +235,16 @@ PY
 USERS_OK=true
 USERS_AGREE=null
 USERS_PEERS=0
+# "unknown" when no other member answered: their /cluster (port 8080) may be closed to
+# this host, which is not the same as agreeing. See GUARDDOG.md.
+USERS_STATE=unknown
 if [ -n "$USERFILE_DIGEST" ]; then
   _agree=0
   for _e in "${ENDPOINTS[@]}"; do
     read -r _h _p <<< "$_e"
-    # Not this host: one of its own addresses.
-    ip -o addr show 2>/dev/null | grep -qwF "$_h" && continue
+    # Not this host: one of its own addresses (a member named by hostname is resolved).
+    _a=$(getent ahostsv4 "$_h" 2>/dev/null | awk 'NR == 1 { print $1 }')
+    ip -o addr show 2>/dev/null | grep -qwF "${_a:-$_h}" && continue
     _d=$(curl -s --max-time 4 "http://$_h:$HEALTH_PORT/cluster" 2>/dev/null \
          | python3 -c 'import json,sys; print(json.load(sys.stdin).get("userfile") or "")' 2>/dev/null)
     case "$_d" in ''|*[!0-9a-f]*) continue ;; esac
@@ -244,6 +252,10 @@ if [ -n "$USERFILE_DIGEST" ]; then
     [ "$_d" = "$USERFILE_DIGEST" ] && _agree=$((_agree + 1))
   done
   USERS_AGREE=$_agree
+  if [ "$USERS_PEERS" -gt 0 ]; then
+    USERS_STATE=agree
+    [ "$_agree" -eq 0 ] && USERS_STATE=differ
+  fi
   if [ "$USERS_PEERS" -gt 0 ] && [ "$_agree" -eq 0 ]; then
     [ "$(_count "$USERS_BAD" up)" -ge "$USERS_CHECKS" ] && USERS_OK=false
   else
@@ -253,9 +265,9 @@ fi
 
 # ── State for /health ───────────────────────────────────────────────────────
 _comps_json=$(printf '"%s", ' $GD_CLUSTER_COMPONENTS); _comps_json="[${_comps_json%, }]"
-printf '{"at": %s, "role": "%s", "components": %s, "members": %s, "reachable": %s, "quorum_enforced": %s, "quorum_ok": %s, "nats_link": "%s", "nats_link_ok": %s, "grid_servers": %s, "grid_ok": %s, "users_ok": %s, "userfile": "%s", "userfile_peers": %s, "userfile_agree": %s}\n' \
+printf '{"at": %s, "role": "%s", "components": %s, "members": %s, "reachable": %s, "quorum_enforced": %s, "quorum_ok": %s, "nats_link": "%s", "nats_link_ok": %s, "grid_servers": %s, "grid_ok": %s, "users": "%s", "users_ok": %s, "userfile": "%s", "userfile_peers": %s, "userfile_agree": %s}\n' \
   "$(date +%s)" "$GD_CLUSTER_ROLE" "$_comps_json" "$MEMBERS" "$REACHABLE" "$QUORUM_ENFORCED" "$QUORUM_OK" \
-  "$NATS_LINK" "$NATS_LINK_OK" "$GRID_SERVERS" "$GRID_OK" "$USERS_OK" "$USERFILE_DIGEST" "$USERS_PEERS" "$USERS_AGREE" \
+  "$NATS_LINK" "$NATS_LINK_OK" "$GRID_SERVERS" "$GRID_OK" "$USERS_STATE" "$USERS_OK" "$USERFILE_DIGEST" "$USERS_PEERS" "$USERS_AGREE" \
   > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"
 
 # ── Alerts on the quorum and on NATS as a whole (never a restart) ───────────
@@ -341,7 +353,8 @@ if [ -z "$ACTION" ]; then
 fi
 
 [ -f "$RESTART_LOCK" ] && exit 0
-if [ -f "$LAST_RESTART_FILE" ] && [ $(( $(date +%s) - $(cat "$LAST_RESTART_FILE") )) -lt "$COOLDOWN_SECS" ]; then
+_last=$(cat "$LAST_RESTART_FILE" 2>/dev/null | tr -cd '0-9')
+if [ -n "$_last" ] && [ $(( $(date +%s) - _last )) -lt "$COOLDOWN_SECS" ]; then
   exit 0
 fi
 _now=$(date +%s)
@@ -389,6 +402,10 @@ Check after the restart:
   cat /var/lib/takguard/cluster-state.json"
 
 touch "$RESTART_LOCK"
+# The lock stops every TAK watch on this host; it must not outlive this run, even when
+# systemd stops it (takclusterguard.service's TimeoutStartSec).
+trap 'rm -f "$RESTART_LOCK"' EXIT
+trap 'exit 143' TERM INT HUP
 date +%s > "$LAST_RESTART_FILE"
 echo $((_daily + 1)) > "$DAILY_COUNT_FILE"
 if [ "$REJOIN" = 1 ]; then

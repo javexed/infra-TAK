@@ -115,7 +115,11 @@ MISSING_PROCESSES=()
 # cluster.json, see _gd-tak-lib.sh): a secondary has no config, retention or plugins,
 # and counting those as missing would restart a healthy member every few minutes.
 _EXPECTED="messaging api config plugins retention"
-gd_cluster_mode && _EXPECTED="$GD_CLUSTER_COMPONENTS"
+_EXPECTED_HDR="Expected 5 processes:"
+if gd_cluster_mode; then
+  _EXPECTED="$GD_CLUSTER_COMPONENTS"
+  _EXPECTED_HDR="Expected processes on this cluster member: $(echo $_EXPECTED | tr ' ' ',')"
+fi
 
 for _c in $_EXPECTED; do
   if ! gd_tak_pgrep "$(gd_tak_component_pattern "$_c")"; then
@@ -169,7 +173,7 @@ Service Status: Running (but incomplete)
 Missing Processes: $MISSING_LIST
 Consecutive failures: $FAIL_COUNT
 
-Expected processes: $(echo $_EXPECTED | tr ' ' ',')
+$_EXPECTED_HDR
 - messaging (client connections)
 - api (web interface)
 - config (configuration)
