@@ -31333,7 +31333,7 @@ def _guarddog_timer_list():
     """All Guard Dog timer unit names (core + optional service monitors)."""
     return ['tak8089guard.timer', 'takoomguard.timer', 'takdiskguard.timer', 'takdiskioguard.timer',
             'takdbguard.timer', 'takcotdbguard.timer', 'taknetguard.timer', 'takrelayguard.timer',
-            'takwerxsetupapwatch.timer',
+            'takclusterguard.timer', 'takwerxsetupapwatch.timer',
             'takprocessguard.timer', 'takcertguard.timer', 'takintcaguard.timer',
             'takauthentikguard.timer', 'takauthentiktasklogpurge.timer',
             'takdbrepack.timer', 'takretentionguard.timer',
@@ -35347,6 +35347,10 @@ def run_guarddog_deploy(alert_email):
             # no-ops silently when no relay is configured (no /etc/wireguard/wg0.conf),
             # and starts watching the moment the operator connects a relay later.
             'tak-relay-watch.sh',
+            # TAK Server cluster member (native, off Kubernetes): quorum, the messaging NATS
+            # link and the user file. Installed fleet-wide; it no-ops unless TAK's own
+            # CoreConfig has <cluster enabled="true"> (gd_cluster_mode in _gd-tak-lib.sh).
+            'tak-cluster-watch.sh',
             # v10.1.0 Leg 6b: Setup AP engine + auto-trigger watcher. The engine is
             # invoked by a systemd unit (console start/stop) and by the watcher; the
             # watcher no-ops on boxes with no wifi radio or with auto-AP disabled.
@@ -35482,6 +35486,8 @@ def run_guarddog_deploy(alert_email):
             ('taknetguard.timer', '[Unit]\nDescription=TAK Network Monitor Timer\nRequires=taknetguard.service\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=1min\nAccuracySec=30s\n\n[Install]\nWantedBy=timers.target\n'),
             ('takrelayguard.service', '[Unit]\nDescription=TAK Relay Tunnel Monitor (connectivity anchor)\nAfter=network.target\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/tak-relay-watch.sh\n'),
             ('takrelayguard.timer', '[Unit]\nDescription=TAK Relay Tunnel Monitor Timer\nRequires=takrelayguard.service\n\n[Timer]\nOnBootSec=3min\nOnUnitActiveSec=1min\nAccuracySec=30s\n\n[Install]\nWantedBy=timers.target\n'),
+            ('takclusterguard.service', '[Unit]\nDescription=TAK Cluster Member Monitor\nAfter=network-online.target\n\n[Service]\nType=oneshot\nTimeoutStartSec=900\nExecStart=/opt/tak-guarddog/tak-cluster-watch.sh\n'),
+            ('takclusterguard.timer', '[Unit]\nDescription=Run TAK cluster member monitor every 1 minute\n\n[Timer]\nOnBootSec=5min\nOnUnitActiveSec=1min\nAccuracySec=15s\nUnit=takclusterguard.service\n\n[Install]\nWantedBy=timers.target\n'),
             # v10.1.0 Leg 6b: Setup AP. The service is the console's start/stop handle
             # (RemainAfterExit so `systemctl start` = AP up, `stop` = AP down + client
             # restored). The watcher timer drives the automatic no-uplink trigger.
@@ -35679,8 +35685,8 @@ def run_guarddog_deploy(alert_email):
             return
         timers = ['tak8089guard.timer', 'takoomguard.timer', 'takdiskguard.timer', 'takdiskioguard.timer',
                   'takswapreclaim.timer', 'takbuildcachereclaim.timer',
-                  'taknetguard.timer', 'takrelayguard.timer', 'takwerxsetupapwatch.timer',
-                  'takprocessguard.timer', 'takcertguard.timer', 'takintcaguard.timer',
+                  'taknetguard.timer', 'takrelayguard.timer', 'takclusterguard.timer',
+                  'takwerxsetupapwatch.timer', 'takprocessguard.timer', 'takcertguard.timer', 'takintcaguard.timer',
                   'takjvmguard.timer']
         if is_two_server and s1_host:
             timers.append('takremotedbguard.timer')
