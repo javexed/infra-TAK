@@ -83,20 +83,29 @@ def _run(cmd, **kw):
         return None
 
 
+def cluster_element(text):
+    """CoreConfig's first <cluster ...> start tag outside comments, on one line, or ''.
+    The same as gd_cluster_element in _gd-tak-lib.sh: a commented-out example is not the
+    configuration, and the tag may span lines."""
+    text = re.sub(r'<!--.*?-->', '', text, flags=re.S)
+    m = re.search(r'<cluster\s[^>]*>', text)
+    return ' '.join(m.group(0).split()) if m else ''
+
+
 def cluster_mode():
     """True on a native TAK Server cluster member: CoreConfig has <cluster enabled="true">
     and not kubernetes="true". Such a member runs takserver-messaging and the other
     component units, never takserver.service, so asking for takserver.service answered
-    503 on every member of a working cluster."""
+    503 on every member of a working cluster. Anything unreadable is not a cluster: the
+    single-server check is the safe answer, and /health must answer whatever the file holds."""
     if _conf.get('tak_mode') == 'container':
         return False
     try:
-        with open(CORECONFIG) as f:
-            text = f.read()
-    except OSError:
+        with open(CORECONFIG, errors='replace') as f:
+            el = cluster_element(f.read())
+    except Exception:
         return False
-    m = re.search(r'<cluster\s[^>]*>', text)
-    return bool(m) and 'enabled="true"' in m.group(0) and 'kubernetes="true"' not in m.group(0)
+    return 'enabled="true"' in el and 'kubernetes="true"' not in el
 
 
 def cluster_checks():
@@ -108,7 +117,7 @@ def cluster_checks():
             state = json.load(f)
         if time.time() - float(state.get('at', 0)) > CLUSTER_STATE_MAX_AGE_S:
             return {}
-    except (OSError, ValueError, TypeError):
+    except Exception:
         return {}
     return {'cluster_quorum': state.get('quorum_ok') is not False,
             'cluster_nats_link': state.get('nats_link_ok') is not False,
@@ -124,10 +133,13 @@ def cluster_state_public():
     try:
         with open(CLUSTER_STATE) as f:
             state = json.load(f)
-    except (OSError, ValueError):
+        if not isinstance(state, dict):
+            return {}
+    except Exception:
         return {}
     keep = ('at', 'role', 'components', 'members', 'reachable', 'quorum_enforced', 'quorum_ok',
-            'nats_link', 'nats_link_ok', 'grid_servers', 'grid_ok', 'users_ok', 'userfile', 'userfile_peers', 'userfile_agree')
+            'nats_link', 'nats_link_ok', 'grid_servers', 'grid_ok', 'users', 'users_ok', 'userfile',
+            'userfile_peers', 'userfile_agree')
     return {k: state[k] for k in keep if k in state}
 
 
@@ -217,6 +229,10 @@ class HealthHandler(BaseHTTPRequestHandler):
         if self.path == '/health':
             checks = self.check_health()
             self.send_response(200 if checks['healthy'] else 503)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+        elif self.path == '/cluster':
+            self.send_response(404 if cluster_state_public() is None else 200)
             self.send_header('Content-type', 'application/json')
             self.end_headers()
         else:

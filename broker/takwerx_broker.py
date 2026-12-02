@@ -851,6 +851,7 @@ UNIT_FILES = frozenset({
     'mediamtx.service', 'mediamtx-webeditor.service',
     'mediamtx-cert-sync.service', 'mediamtx-cert-sync.timer',
     'tak-health.service', 'tak-metrics-collector.service', 'tak-post-start.service',
+    'tak-cluster-start.service',   # Guard Dog: a TAK Server cluster member's start at boot
     'takauthentiktasklogpurge.service', 'takauthentiktasklogpurge.timer',
     'takautovacuum.service', 'takautovacuum.timer',
     'takbuildcachereclaim.service', 'takbuildcachereclaim.timer',
@@ -865,6 +866,7 @@ UNIT_FILES = frozenset({
     'takwerx-setup-ap.service', 'takwerxsetupapwatch.service', 'takwerxsetupapwatch.timer',
     # drop-ins
     'takserver.service.d/soft-start.conf', 'takserver.service.d/jvm-pin.conf',
+    'takserver.service.d/cluster-member.conf',   # Guard Dog: takserver.service skips itself on a cluster member
     'caddy.service.d/10-takwerx-boot.conf', 'caddy.service.d/10-takwerx-acme-eab.conf',
     'caddy.service.d/20-takwerx-run.conf',      # ops #814: /run/caddy for Caddy's admin socket
     'mediamtx-webeditor.service.d/10-infratak-journal.conf',

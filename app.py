@@ -33177,7 +33177,7 @@ def guarddog_uninstall():
         subprocess.run(_sudo_wrap(['systemctl', 'disable', u]), capture_output=True, timeout=5)
     services_extra = ['tak8089guard.service', 'takoomguard.service', 'takdiskguard.service', 'takdiskioguard.service', 'takdbguard.service',
                       'takcotdbguard.service', 'taknetguard.service', 'takprocessguard.service', 'takcertguard.service',
-                      'takintcaguard.service', 'takremotedbauthguard.service',
+                      'takintcaguard.service', 'takremotedbauthguard.service', 'takclusterguard.service', 'tak-cluster-start.service',
                       'takauthentikguard.service', 'takmediamtxguard.service', 'taknoderedguard.service', 'takfeedsourceguard.service', 'takcloudtakguard.service', 'taktakportalguard.service', 'tak-health.service']
     # ops #1663: the list above is hand-kept and had fallen behind the timers. Every timer's own
     # service file goes too (taken from the timer name, so a timer added to the list is never left
@@ -33189,6 +33189,8 @@ def guarddog_uninstall():
     for name in timers + [u for u in extra_units if u.endswith('.timer')] + services_extra:
         # v10.0.5 non-root: /etc/systemd/system is root-owned — remove via broker.
         subprocess.run(_sudo_wrap(['rm', '-f', os.path.join('/etc/systemd/system', name)]), capture_output=True)
+    subprocess.run(_sudo_wrap(['systemctl', 'disable', 'tak-cluster-start.service']), capture_output=True, timeout=5)
+    subprocess.run(_sudo_wrap(['rm', '-f', '/etc/systemd/system/takserver.service.d/cluster-member.conf']), capture_output=True)
     if os.path.exists('/opt/tak-guarddog'):
         subprocess.run(_sudo_wrap(['rm', '-rf', '/opt/tak-guarddog']), capture_output=True, timeout=30)
     subprocess.run(_sudo_wrap(['systemctl', 'daemon-reload']), capture_output=True, timeout=10)
@@ -36917,7 +36919,7 @@ def run_guarddog_deploy(alert_email, keep_off=False):
             # TAK Server cluster member (native, off Kubernetes): quorum, the messaging NATS
             # link and the user file. Installed fleet-wide; it no-ops unless TAK's own
             # CoreConfig has <cluster enabled="true"> (gd_cluster_mode in _gd-tak-lib.sh).
-            'tak-cluster-watch.sh',
+            'tak-cluster-watch.sh', 'tak-cluster-start.sh',
             # v10.1.0 Leg 6b: Setup AP engine + auto-trigger watcher. The engine is
             # invoked by a systemd unit (console start/stop) and by the watcher; the
             # watcher no-ops on boxes with no wifi radio or with auto-AP disabled.
@@ -37053,8 +37055,12 @@ def run_guarddog_deploy(alert_email, keep_off=False):
             ('taknetguard.timer', '[Unit]\nDescription=TAK Network Monitor Timer\nRequires=taknetguard.service\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=1min\nAccuracySec=30s\n\n[Install]\nWantedBy=timers.target\n'),
             ('takrelayguard.service', '[Unit]\nDescription=TAK Relay Tunnel Monitor (connectivity anchor)\nAfter=network.target\n\n[Service]\nType=oneshot\nExecStart=/opt/tak-guarddog/tak-relay-watch.sh\n'),
             ('takrelayguard.timer', '[Unit]\nDescription=TAK Relay Tunnel Monitor Timer\nRequires=takrelayguard.service\n\n[Timer]\nOnBootSec=3min\nOnUnitActiveSec=1min\nAccuracySec=30s\n\n[Install]\nWantedBy=timers.target\n'),
-            ('takclusterguard.service', '[Unit]\nDescription=TAK Cluster Member Monitor\nAfter=network-online.target\n\n[Service]\nType=oneshot\nTimeoutStartSec=900\nExecStart=/opt/tak-guarddog/tak-cluster-watch.sh\n'),
+            ('takclusterguard.service', '[Unit]\nDescription=TAK Cluster Member Monitor\nAfter=network-online.target\n\n[Service]\nType=oneshot\nTimeoutStartSec=1800\nExecStart=/opt/tak-guarddog/tak-cluster-watch.sh\n'),
             ('takclusterguard.timer', '[Unit]\nDescription=Run TAK cluster member monitor every 1 minute\n\n[Timer]\nOnBootSec=5min\nOnUnitActiveSec=1min\nAccuracySec=15s\nUnit=takclusterguard.service\n\n[Install]\nWantedBy=timers.target\n'),
+            # TAK Server cluster member: start this host's components in order at boot (config
+            # first; a secondary waits for the primary), since takserver.service skips itself
+            # there (cluster-member.conf below). Exits at once unless gd_cluster_mode.
+            ('tak-cluster-start.service', '[Unit]\nDescription=TAK Cluster Member Start (components in order)\nWants=network-online.target\nAfter=network-online.target docker.service ' + _PG_SVC_AFTER + '\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nTimeoutStartSec=1200\nExecStart=/opt/tak-guarddog/tak-cluster-start.sh\n\n[Install]\nWantedBy=multi-user.target\n'),
             # v10.1.0 Leg 6b: Setup AP. The service is the console's start/stop handle
             # (RemainAfterExit so `systemctl start` = AP up, `stop` = AP down + client
             # restored). The watcher timer drives the automatic no-uplink trigger.
@@ -37196,6 +37202,15 @@ def run_guarddog_deploy(alert_email, keep_off=False):
             # is a no-op there. This has been broken on RHEL since 10.1.44.
             _write_priv(tak_dropin, '[Unit]\nAfter=network-online.target ' + _PG_SVC_AFTER + '\nWants=network-online.target\n\n[Service]\nTimeoutStartSec=300\nExecStartPre=+-/opt/tak-guarddog/tak-boot-sequencer.sh\n')
             plog("✓ TAK Server soft-start drop-in installed (boot sequencer waits for PostgreSQL + Authentik before TAK starts)")
+            # TAK Server cluster member (native, off Kubernetes): takserver.service starts
+            # config, messaging and api at once, and a config node on a secondary; but
+            # tak-post-start.service Wants= it, so it starts at boot anyway. On a member it
+            # skips itself (ExecCondition: skipped, not failed) and tak-cluster-start.service
+            # starts the components in order. On any box gd_cluster_mode does not call a
+            # cluster member, takserver starts as before. Written after the Guard Dog
+            # scripts, and removed with them on uninstall.
+            _write_priv(os.path.join(tak_dropin_dir, 'cluster-member.conf'),
+                        '[Service]\nExecCondition=+/opt/tak-guarddog/tak-cluster-start.sh condition\n')
             # v10.1.63 W3: pin TAK to its own JDK 17 in the same breath. Also re-applied on
             # every console startup — see _pin_takserver_jvm().
             try:
@@ -37326,6 +37341,7 @@ def run_guarddog_deploy(alert_email, keep_off=False):
         # v0.9.12 A6: source-scope UFW for Guard Dog health endpoint
         _auto_harden_guarddog_8080(settings, plog=plog)
         subprocess.run(_sudo_wrap(['systemctl', 'enable', 'tak-post-start.service']), capture_output=True, text=True, timeout=5)
+        subprocess.run(_sudo_wrap(['systemctl', 'enable', 'tak-cluster-start.service']), capture_output=True, text=True, timeout=5)
         # v10.1.57 W4: boot oneshot, so it needs enabling the same way — a timer would
         # never fire it (there is exactly one previous boot to classify, at boot).
         subprocess.run(_sudo_wrap(['systemctl', 'enable', 'takrestartwatch.service']), capture_output=True, text=True, timeout=5)
