@@ -169,9 +169,15 @@ if [ "$TAK_UP" = 1 ]; then
   _pid=$(pgrep -u tak -o -f "$(gd_tak_component_pattern messaging)" 2>/dev/null)
   _conns=$(ss -tnpH state established 2>/dev/null)
   if [ -n "$_pid" ] && [ -n "$_conns" ]; then
+    # A socket to a NATS port is not enough: cut off without a reset, it stays
+    # ESTABLISHED until NATS's ping gives up, while every message through it is lost
+    # (measured: two minutes with no CoT between the two hosts of the majority). So the
+    # server at its other end must also accept a new connection from this host.
     NATS_LINK="down"
     while read -r _peer; do
-      [ -n "${NATS_PORTS[${_peer##*:}]:-}" ] && { NATS_LINK="up"; break; }
+      _pp=${_peer##*:}; _ph=${_peer%:*}; _ph=${_ph#[}; _ph=${_ph%]}; _ph=${_ph#::ffff:}
+      [ -n "${NATS_PORTS[$_pp]:-}" ] || continue
+      gd_tcp_up "$_ph" "$_pp" && { NATS_LINK="up"; break; }
     done < <(printf '%s\n' "$_conns" | grep -F "pid=$_pid," \
                | awk '{ for (i = 2; i <= NF; i++) if ($i ~ /^users:/) print $(i - 1) }')
   fi

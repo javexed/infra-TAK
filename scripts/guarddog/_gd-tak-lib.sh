@@ -328,21 +328,30 @@ gd_db_restart() {
 # secondary's messaging is started, so a restart does not land in that same wait.
 # "ignite_unit" names this host's own Ignite SERVER unit, when it has one; the cluster
 # monitor then watches that server's topology (see tak-cluster-watch.sh).
+# "nats" lists every member's NATS server ("10.0.0.20:4222", port 4222 when none is
+# given); the cluster monitor counts members and the quorum from it. Absent, it reads
+# them from CoreConfig's natsURL. List them here when natsURL names one host-local
+# name on every member (nats://tak-nats:4222, resolved per host to its own NATS): TAK
+# serves the primary's CoreConfig to every messaging process, so a per-host natsURL is
+# not possible, and with all servers listed jnats picks one at random, often another
+# host's.
 GD_CLUSTER_FILE="${GD_CLUSTER_FILE:-/etc/takguard/cluster.json}"
 GD_CORECONFIG="${GD_CORECONFIG:-/opt/tak/CoreConfig.xml}"
 GD_CLUSTER_ROLE="secondary"
 GD_CLUSTER_COMPONENTS="messaging api"
 GD_CLUSTER_PRIMARY=""
 GD_CLUSTER_IGNITE_UNIT=""
+GD_CLUSTER_NATS=""
 if [ -f "$GD_CLUSTER_FILE" ]; then
   {
     IFS= read -r _gd_crole
     IFS= read -r _gd_ccomp
     IFS= read -r _gd_cprim
     IFS= read -r _gd_cign
+    IFS= read -r _gd_cnats
   } < <(python3 - "$GD_CLUSTER_FILE" <<'PY'
 import json, re, sys
-role, comps, prim, ign = "secondary", ["messaging", "api"], "", ""
+role, comps, prim, ign, nats = "secondary", ["messaging", "api"], "", "", []
 try:
     with open(sys.argv[1]) as f:
         c = json.load(f)
@@ -358,16 +367,21 @@ try:
     u = str(c.get("ignite_unit") or "")
     if re.fullmatch(r"[A-Za-z0-9_.@-]{1,100}", u) and not u.startswith("takserver"):
         ign = u
+    for n in c.get("nats") or []:
+        m = re.fullmatch(r"([A-Za-z0-9.-]{1,253})(?::([0-9]{1,5}))?", str(n))
+        if m:
+            nats.append("%s:%s" % (m.group(1), m.group(2) or "4222"))
 except Exception:
     pass
-print(role); print(" ".join(comps)); print(prim); print(ign)
+print(role); print(" ".join(comps)); print(prim); print(ign); print(" ".join(nats))
 PY
   )
   GD_CLUSTER_ROLE="${_gd_crole:-secondary}"
   GD_CLUSTER_COMPONENTS="${_gd_ccomp:-messaging api}"
   GD_CLUSTER_PRIMARY="${_gd_cprim:-}"
   GD_CLUSTER_IGNITE_UNIT="${_gd_cign:-}"
-  unset _gd_crole _gd_ccomp _gd_cprim _gd_cign
+  GD_CLUSTER_NATS="${_gd_cnats:-}"
+  unset _gd_crole _gd_ccomp _gd_cprim _gd_cign _gd_cnats
 fi
 
 # gd_cluster_element -> TAK's <cluster ...> start tag from CoreConfig, or nothing.
@@ -384,9 +398,14 @@ gd_cluster_mode() {
   return 0
 }
 
-# gd_nats_endpoints -> one "host port" line per NATS server in CoreConfig's natsURL
-# (nats://a:4222,nats://b:4222). Port 4222 when the URL names none.
+# gd_nats_endpoints -> one "host port" line per member's NATS server: cluster.json's
+# "nats" when set, else CoreConfig's natsURL (nats://a:4222,nats://b:4222). Port 4222
+# when the URL names none.
 gd_nats_endpoints() {
+  if [ -n "$GD_CLUSTER_NATS" ]; then
+    printf '%s\n' $GD_CLUSTER_NATS | sed 's/:/ /'
+    return
+  fi
   gd_cluster_element | grep -oP 'natsURL="\K[^"]*' | tr ',' '\n' \
     | sed -nE 's#^[[:space:]]*[a-z]+://([^@/]*@)?(\[[^]]*\]|[^:/[:space:]]+)(:([0-9]+))?.*#\2 \4#p' \
     | awk '{ print $1, ($2 == "" ? 4222 : $2) }'

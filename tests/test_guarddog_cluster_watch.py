@@ -218,6 +218,16 @@ def test_cluster_json_sets_role_and_components(box):
     assert s['role'] == 'primary' and s['components'] == ['config', 'messaging', 'api', 'retention']
 
 
+def test_cluster_json_lists_the_members_when_natsurl_is_host_local(box):
+    box.setup(nats='nats://tak-nats:4222',
+              cluster_json={'role': 'secondary', 'components': ['messaging', 'api'],
+                            'nats': ['10.99.0.1:4222', '10.99.0.2', '10.99.0.3:4222', 'bad host;x']})
+    calls = box()
+    s = box.cstate()
+    assert (s['members'], s['reachable'], s['quorum_enforced']) == (3, 3, True)
+    assert 'probe 10.99.0.2/4222' in _lines(calls) and 'probe tak-nats/4222' not in _lines(calls)
+
+
 def test_default_port_when_the_url_names_none(box):
     box.setup(nats='nats://10.99.0.1,nats://10.99.0.2,nats://10.99.0.3')
     calls = box()
@@ -288,6 +298,18 @@ def test_link_back_resets_the_count(box):
     box()
     calls = box(SS=UNLINKED)
     assert not _restarted(calls)
+
+
+def test_link_to_a_nats_server_this_host_cannot_reach_is_down(box):
+    # N10: messaging's socket to another host's NATS stays ESTABLISHED after a silent cut.
+    reach = '10.99.0.1/4222 10.99.0.3/4222'                  # majority, but not messaging's server
+    box(REACH=reach)
+    calls = box(REACH=reach)
+    s = box.cstate()
+    assert s['quorum_ok'] is True and s['nats_link'] == 'down' and s['nats_link_ok'] is False
+    assert not _restarted(calls)
+    calls = box(REACH=reach)
+    assert _restarted(calls) == ['systemctl stop takserver-messaging', 'systemctl start takserver-messaging']
 
 
 def test_no_nats_reachable_alerts_once_and_never_restarts(box):
