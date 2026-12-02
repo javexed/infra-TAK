@@ -17,7 +17,7 @@ then the monitor reports a healthy box as down (ops #815):
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import subprocess, json, socket, os, sys, threading, time
+import subprocess, json, socket, os, re, sys, threading, time
 
 _conf_path = '/opt/tak-guarddog/guarddog.conf'
 _conf = {}
@@ -27,6 +27,11 @@ if os.path.isfile(_conf_path):
             _conf = json.load(f)
     except Exception:
         pass
+
+# TAK Server cluster member (native, off Kubernetes): see gd_cluster_mode in _gd-tak-lib.sh.
+CORECONFIG = '/opt/tak/CoreConfig.xml'
+CLUSTER_STATE = '/var/lib/takguard/cluster-state.json'
+CLUSTER_STATE_MAX_AGE_S = 180   # tak-cluster-watch runs every minute; older is not an answer
 
 REQUEST_TIMEOUT_S = 5      # per read or write on a connection
 REQUEST_DEADLINE_S = 10    # per connection, from accept to the end of the answer
@@ -78,10 +83,59 @@ def _run(cmd, **kw):
         return None
 
 
+def cluster_mode():
+    """True on a native TAK Server cluster member: CoreConfig has <cluster enabled="true">
+    and not kubernetes="true". Such a member runs takserver-messaging and the other
+    component units, never takserver.service, so asking for takserver.service answered
+    503 on every member of a working cluster."""
+    if _conf.get('tak_mode') == 'container':
+        return False
+    try:
+        with open(CORECONFIG) as f:
+            text = f.read()
+    except OSError:
+        return False
+    m = re.search(r'<cluster\s[^>]*>', text)
+    return bool(m) and 'enabled="true"' in m.group(0) and 'kubernetes="true"' not in m.group(0)
+
+
+def cluster_checks():
+    """tak-cluster-watch's verdict on this member, or {} when there is none fresh enough to
+    trust. Missing or stale never fails the health check: a monitor that stopped running
+    must not take every member out of a load balancer at once."""
+    try:
+        with open(CLUSTER_STATE) as f:
+            state = json.load(f)
+        if time.time() - float(state.get('at', 0)) > CLUSTER_STATE_MAX_AGE_S:
+            return {}
+    except (OSError, ValueError, TypeError):
+        return {}
+    return {'cluster_quorum': state.get('quorum_ok') is not False,
+            'cluster_nats_link': state.get('nats_link_ok') is not False,
+            'cluster_grid': state.get('grid_ok') is not False}
+
+
+def cluster_state_public():
+    """GET /cluster: this member's tak-cluster-watch state, for the other members (they
+    compare the user-file digest) and for people. Only fields with no secret in them; on a
+    box that is not a cluster member, None (404)."""
+    if not cluster_mode():
+        return None
+    try:
+        with open(CLUSTER_STATE) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    keep = ('at', 'role', 'components', 'members', 'reachable', 'quorum_enforced', 'quorum_ok',
+            'nats_link', 'nats_link_ok', 'grid_servers', 'grid_ok', 'users_ok', 'userfile', 'userfile_peers', 'userfile_agree')
+    return {k: state[k] for k in keep if k in state}
+
+
 def run_checks():
     checks = {}
+    clustered = cluster_mode()
 
-    r = _run(['systemctl', 'is-active', 'takserver'])
+    r = _run(['systemctl', 'is-active', 'takserver-messaging' if clustered else 'takserver'])
     checks['takserver'] = bool(r) and r.returncode == 0
 
     r = _run(['ss', '-ltn', 'sport = :8089'], text=True)
@@ -103,6 +157,9 @@ def run_checks():
             checks['remote_db'] = True
         except Exception:
             checks['remote_db'] = False
+
+    if clustered:
+        checks.update(cluster_checks())
 
     checks['healthy'] = all(checks.values())
     return checks
@@ -168,6 +225,13 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_GET(self):
+        if self.path == '/cluster':
+            state = cluster_state_public()
+            self.send_response(404 if state is None else 200)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(state if state is not None else {}).encode() + b'\n')
+            return
         if self.path == '/health':
             checks = self.check_health()
             self.send_response(200 if checks['healthy'] else 503)

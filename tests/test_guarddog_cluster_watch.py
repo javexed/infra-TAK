@@ -1,0 +1,576 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# infra-TAK — TAK Infrastructure Platform
+# Copyright (C) 2026 Andreas Johansson (TAKWERX)
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""Guard Dog on a native TAK Server cluster member (tak-cluster-watch.sh and the cluster
+branches of _gd-tak-lib.sh, tak-process-watch.sh, tak-8089-watch.sh, tak-health-endpoint.py).
+
+A cluster member runs takserver-messaging / -api / -config ... and never takserver.service,
+so before this every TAK check stood down on a working cluster and /health answered 503.
+
+The REAL scripts run here with their absolute paths pointed into a sandbox and systemctl,
+pgrep, pkill, ss, curl, timeout (the TCP probe), logger and sleep stubbed; every call is
+recorded.
+"""
+
+import importlib.util
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+import pytest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+GD = REPO / 'scripts' / 'guarddog'
+LIB = (GD / '_gd-tak-lib.sh').read_text()
+WATCH = (GD / 'tak-cluster-watch.sh').read_text()
+PROCESS = (GD / 'tak-process-watch.sh').read_text()
+PORT8089 = (GD / 'tak-8089-watch.sh').read_text()
+
+NATS3 = 'nats://10.99.0.1:4222,nats://10.99.0.2:4222,nats://10.99.0.3:4222'
+CLUSTER_CC = '<Configuration><cluster enabled="true" kubernetes="false" natsURL="%s"/></Configuration>'
+USERS = ('<UserAuthenticationFile>'
+         '<User identifier="admin" password="x"><groupList>__ANON__</groupList></User>'
+         '<User identifier="user1" password="x"><groupList>BLUE</groupList></User>'
+         '<!-- <User identifier="commented" password="x"/> -->'
+         '<User identifier="user4" password="x"><groupList>RED</groupList></User>'
+         '</UserAuthenticationFile>')
+
+SYSTEMCTL = r'''#!/bin/bash
+echo "systemctl $*" >> "$CALLS"
+case "$1" in
+  is-active) [ "$2" = --quiet ] && u=$3 || u=$2
+             case " ${ACTIVE:-takserver-messaging} " in *" $u "*) exit 0 ;; esac; exit 3 ;;
+  is-failed) exit 1 ;;
+  show) echo "${MONO:-100000000}" ;;
+  cat) exit 0 ;;
+  start) [ "$2" = takserver-config ] && echo "Started TAK Server config Microservice" >> "$CONFIG_LOG" ;;
+esac
+exit 0
+'''
+
+PGREP = r'''#!/bin/bash
+echo "pgrep $*" >> "$CALLS"
+pat="${@: -1}"
+for p in ${PROCS-spring.profiles.active=messaging spring.profiles.active=api}; do
+  if [ "$p" = "$pat" ]; then
+    case " $* " in *" -o "*) echo 4242 ;; esac
+    exit 0
+  fi
+done
+exit 1
+'''
+
+# gd_tcp_up runs `timeout 4 bash -c "exec 3<>/dev/tcp/HOST/PORT"`: answer from $REACH.
+TIMEOUT = r'''#!/bin/bash
+hp=$(printf '%s' "$*" | grep -oE '/dev/tcp/[^ "]+' | cut -d/ -f4-)
+echo "probe $hp" >> "$CALLS"
+case " ${REACH-10.99.0.1/4222 10.99.0.2/4222 10.99.0.3/4222} " in *" $hp "*) exit 0 ;; esac
+exit 1
+'''
+
+# curl http://HOST:8080/cluster -> {"userfile": <digest>} from $PEERS ("host=digest host=digest").
+CURL = r'''#!/bin/bash
+echo "curl $*" >> "$CALLS"
+url="${@: -1}"; h=${url#http://}; h=${h%%:*}
+for kv in $PEERS; do [ "${kv%%=*}" = "$h" ] && { printf '{"userfile": "%s"}' "${kv#*=}"; exit 0; }; done
+exit 7
+'''
+
+# `ip -o addr show`: this host is $SELF (10.99.0.3 unless told otherwise).
+IP = r'''#!/bin/bash
+echo "2: br-tak    inet ${SELF-10.99.0.3}/24 brd 10.99.0.255 scope global br-tak"
+'''
+
+LINKED = '0 0 10.99.0.3:41234 10.99.0.2:4222 users:(("java",pid=4242,fd=200))'
+UNLINKED = '0 0 192.168.1.23:8089 192.168.1.69:5555 users:(("java",pid=4242,fd=201))'
+
+
+@pytest.fixture
+def box(tmp_path):
+    calls = tmp_path / 'calls.log'
+    state, logs, gd, stubs = (tmp_path / d for d in ('state', 'log', 'gd', 'bin'))
+    tak = tmp_path / 'tak'
+    etc = tmp_path / 'etc'
+    for d in (state, logs, gd, stubs, tak / 'work', tak / 'logs', etc):
+        d.mkdir(parents=True)
+
+    def sandbox(text):
+        return (text.replace('/var/lib/takguard', str(state))
+                    .replace('/var/log/takguard', str(logs))
+                    .replace('/opt/tak-guarddog/', str(gd) + '/')
+                    .replace('/opt/tak/', str(tak) + '/')
+                    .replace('/etc/takguard', str(etc))
+                    .replace('/proc/uptime', str(tmp_path / 'uptime')))
+
+    (gd / '_gd-tak-lib.sh').write_text(sandbox(LIB))
+    scripts = {}
+    for name, text in (('cluster', WATCH), ('process', PROCESS), ('8089', PORT8089)):
+        p = tmp_path / ('%s.sh' % name)
+        p.write_text(sandbox(text))
+        scripts[name] = p
+    (gd / 'send-alert-email.sh').write_text(
+        '#!/bin/sh\necho "alert $1" >> "$CALLS"\ncat >> %s\n' % (tmp_path / 'alerts.txt'))
+    (stubs / 'journalctl').write_text(
+        '#!/bin/bash\necho "journalctl $*" >> "$CALLS"\n'
+        '[ -n "$TOPO" ] && echo "[22:02:15] Topology snapshot [ver=53, locNode=7a72ffa8, servers=$TOPO, clients=4, state=ACTIVE]"\n'
+        'exit 0\n')
+    for name, body in (('systemctl', SYSTEMCTL), ('pgrep', PGREP), ('timeout', TIMEOUT), ('curl', CURL), ('ip', IP),
+                       ('ss', '#!/bin/bash\necho "ss $*" >> "$CALLS"\nprintf "%s\\n" "${SS-$LINKED}"\n')):
+        (stubs / name).write_text(body)
+    for name in ('pkill', 'logger', 'sleep'):
+        (stubs / name).write_text('#!/bin/sh\necho "%s $*" >> "$CALLS"\nexit 0\n' % name)
+    for f in stubs.iterdir():
+        f.chmod(0o755)
+    (gd / 'send-alert-email.sh').chmod(0o755)
+
+    def setup(nats=NATS3, cluster=True, users=USERS, users_age=600, cluster_json=None):
+        (tak / 'CoreConfig.xml').write_text(CLUSTER_CC % nats if cluster else '<Configuration/>')
+        uf = tak / 'UserAuthenticationFile.xml'
+        uf.write_text(users)
+        old = time.time() - users_age
+        os.utime(uf, (old, old))
+        cj = etc / 'cluster.json'
+        if cluster_json is None:
+            cj.unlink(missing_ok=True)
+        else:
+            cj.write_text(json.dumps(cluster_json))
+
+    def run(script='cluster', uptime=5000, **env_extra):
+        (tmp_path / 'uptime').write_text('%d.42 9999.00\n' % uptime)
+        if calls.exists():
+            calls.unlink()
+        env = {'PATH': '%s:/usr/bin:/bin:/usr/sbin:/sbin' % stubs, 'CALLS': str(calls),
+               'CONFIG_LOG': str(tak / 'logs' / 'takserver-config.log'), 'LINKED': LINKED}
+        env.update(env_extra)
+        r = subprocess.run(['bash', str(scripts[script])], capture_output=True, text=True, env=env, timeout=60)
+        assert r.returncode == 0, r.stderr
+        return calls.read_text() if calls.exists() else ''
+
+    run.setup = setup
+    run.state = state
+    run.restarts = logs / 'restarts.log'
+    run.alerts = tmp_path / 'alerts.txt'
+    run.tak = tak
+
+    def cstate():
+        return json.loads((state / 'cluster-state.json').read_text())
+    run.cstate = cstate
+    setup()
+    return run
+
+
+def _lines(calls):
+    return calls.splitlines()
+
+
+def _restarted(calls):
+    return [l for l in _lines(calls) if l.startswith(('systemctl stop', 'systemctl start'))]
+
+
+# ── not a cluster ────────────────────────────────────────────────────────────
+
+def test_single_server_box_is_left_alone(box):
+    box.setup(cluster=False)
+    (box.state / 'cluster-state.json').write_text('{"at": 1}')
+    calls = box(ACTIVE='takserver')
+    assert not (box.state / 'cluster-state.json').exists()
+    assert 'curl' not in calls and 'probe' not in calls and not _restarted(calls)
+
+
+def test_kubernetes_cluster_is_left_alone(box):
+    box.setup()
+    (box.tak / 'CoreConfig.xml').write_text('<cluster enabled="true" kubernetes="true" natsURL="%s"/>' % NATS3)
+    calls = box()
+    assert not (box.state / 'cluster-state.json').exists() and 'probe' not in calls
+
+
+# ── healthy member ───────────────────────────────────────────────────────────
+
+def test_healthy_member_writes_a_healthy_state_and_does_nothing(box):
+    calls = box()
+    s = box.cstate()
+    assert (s['members'], s['reachable'], s['quorum_enforced']) == (3, 3, True)
+    assert s['quorum_ok'] and s['nats_link'] == 'up' and s['nats_link_ok'] and s['users_ok']
+    assert s['role'] == 'secondary' and s['components'] == ['messaging', 'api']
+    assert not _restarted(calls) and not box.alerts.exists()
+
+
+def test_cluster_json_sets_role_and_components(box):
+    box.setup(cluster_json={'role': 'primary', 'components': ['retention', 'api', 'messaging', 'config', 'bogus']})
+    box()
+    s = box.cstate()
+    assert s['role'] == 'primary' and s['components'] == ['config', 'messaging', 'api', 'retention']
+
+
+def test_default_port_when_the_url_names_none(box):
+    box.setup(nats='nats://10.99.0.1,nats://10.99.0.2,nats://10.99.0.3')
+    calls = box()
+    assert 'probe 10.99.0.1/4222' in _lines(calls) and box.cstate()['reachable'] == 3
+
+
+# ── 1. quorum ────────────────────────────────────────────────────────────────
+
+def test_minority_reports_unhealthy_after_two_checks_and_recovers(box):
+    box(REACH='10.99.0.3/4222')
+    assert box.cstate()['quorum_ok'] is True                 # one check is not a split
+    calls = box(REACH='10.99.0.3/4222')
+    s = box.cstate()
+    assert s['quorum_ok'] is False and s['reachable'] == 1
+    assert 'cut off from the cluster' in calls and not _restarted(calls)
+    calls = box(REACH='10.99.0.3/4222')
+    assert 'alert' not in calls                              # one alert per split
+    calls = box()
+    assert box.cstate()['quorum_ok'] is True and 'rejoined the cluster' in calls
+
+
+def test_reaching_no_member_is_a_nats_outage_not_a_split(box):
+    for _ in range(3):
+        box(REACH='')
+    assert box.cstate()['quorum_ok'] is True
+
+
+def test_majority_side_stays_healthy(box):
+    box(REACH='10.99.0.1/4222 10.99.0.2/4222')
+    box(REACH='10.99.0.1/4222 10.99.0.2/4222')
+    assert box.cstate()['quorum_ok'] is True
+
+
+def test_two_members_never_enforce_a_quorum(box):
+    box.setup(nats='nats://10.99.0.1:4222,nats://10.99.0.2:4222')
+    for _ in range(3):
+        box(REACH='10.99.0.1/4222')
+    s = box.cstate()
+    assert s['quorum_enforced'] is False and s['quorum_ok'] is True
+
+
+def test_no_restart_while_in_the_minority(box):
+    for _ in range(4):
+        calls = box(REACH='10.99.0.3/4222', SS=UNLINKED)
+    assert not _restarted(calls)
+
+
+# ── 2. messaging's NATS link ─────────────────────────────────────────────────
+
+def test_lost_nats_link_restarts_messaging_only_after_three_checks(box):
+    for _ in range(2):
+        calls = box(SS=UNLINKED)
+        assert not _restarted(calls)
+    assert box.cstate()['nats_link_ok'] is False             # /health drains it from the 2nd check
+    calls = box(SS=UNLINKED)
+    assert _restarted(calls) == ['systemctl stop takserver-messaging', 'systemctl start takserver-messaging']
+    assert 'pkill -9 -u tak -f spring.profiles.active=messaging' in _lines(calls)
+    assert 'pkill -9 -u tak' not in _lines(calls)            # never the whole tak user
+    assert 'no connection to NATS' in box.restarts.read_text()
+    assert (box.state / 'tak_restart_count_24h').read_text().strip() == '1'
+    assert not (box.state / 'restart.lock').exists()
+    assert not (box.state / 'cluster_nats_link_bad').exists()
+
+
+def test_link_back_resets_the_count(box):
+    box(SS=UNLINKED)
+    box(SS=UNLINKED)
+    box()
+    calls = box(SS=UNLINKED)
+    assert not _restarted(calls)
+
+
+def test_no_nats_reachable_alerts_once_and_never_restarts(box):
+    for _ in range(4):
+        calls = box(REACH='', SS=UNLINKED)
+        assert not _restarted(calls)
+    assert box.alerts.read_text().count('accepts a connection from this host') == 1
+
+
+def test_secondary_waits_for_the_primary_before_starting_messaging(box):
+    box.setup(cluster_json={'role': 'secondary', 'components': ['messaging', 'api'], 'primary': '10.0.0.20'})
+    for _ in range(3):
+        calls = box(SS=UNLINKED, REACH='10.99.0.1/4222 10.99.0.2/4222 10.99.0.3/4222 10.0.0.20/8443')
+    lines = _lines(calls)
+    assert lines.index('probe 10.0.0.20/8443') < lines.index('systemctl start takserver-messaging')
+
+
+def test_startup_grace_holds_every_restart(box):
+    for _ in range(4):
+        calls = box(SS=UNLINKED, MONO='4800000000')          # TAK started 200 s ago
+    assert not _restarted(calls)
+
+
+@pytest.mark.parametrize('blocker', ['lock', 'cooldown', 'cap'])
+def test_shared_guards_hold_the_restart(box, blocker):
+    now = int(time.time())
+    if blocker == 'lock':
+        (box.state / 'restart.lock').write_text('')
+    elif blocker == 'cooldown':
+        (box.state / 'last_restart_time').write_text('%d\n' % (now - 60))
+    else:
+        (box.state / 'tak_restart_window').write_text('%d\n' % now)
+        (box.state / 'tak_restart_count_24h').write_text('3\n')
+    for _ in range(3):
+        calls = box(SS=UNLINKED)
+    assert not _restarted(calls)
+    if blocker == 'cap':
+        box(SS=UNLINKED)
+        assert box.restarts.read_text().count('daily restart cap (3) reached') == 1
+        assert 'daily restart cap (3) is reached' in box.alerts.read_text()
+
+
+# ── 3. the Ignite grid left behind by a split ───────────────────────────────
+
+IGN = {'role': 'secondary', 'components': ['messaging', 'api'], 'ignite_unit': 'tak-ignite'}
+IGN_ACTIVE = 'takserver-messaging tak-ignite'
+
+
+def test_grid_of_one_after_a_split_rejoins_ignite_then_restarts_tak(box):
+    box.setup(cluster_json=IGN)
+    calls = box(TOPO='1', ACTIVE=IGN_ACTIVE)
+    assert not _restarted(calls) and box.cstate()['grid_ok'] is True
+    calls = box(TOPO='1', ACTIVE=IGN_ACTIVE)
+    lines = _lines(calls)
+    assert 'systemctl restart tak-ignite' in lines
+    assert lines.index('systemctl restart tak-ignite') < lines.index('systemctl stop takserver-api')
+    assert _restarted(calls) == ['systemctl stop takserver-api', 'systemctl stop takserver-messaging',
+                                 'systemctl start takserver-messaging', 'systemctl start takserver-api']
+    assert 'grid of 1 of 3 members' in box.restarts.read_text()
+    assert not (box.state / 'cluster_grid_bad').exists()
+
+
+def test_grid_failure_drains_health_before_the_restart(box):
+    box.setup(cluster_json=IGN)
+    (box.state / 'restart.lock').write_text('')
+    box(TOPO='1', ACTIVE=IGN_ACTIVE)
+    box(TOPO='1', ACTIVE=IGN_ACTIVE)
+    assert box.cstate()['grid_ok'] is False
+
+
+@pytest.mark.parametrize('topo', ['2', '3'])
+def test_majority_grid_is_fine(box, topo):
+    box.setup(cluster_json=IGN)
+    for _ in range(3):
+        calls = box(TOPO=topo, ACTIVE=IGN_ACTIVE)
+    s = box.cstate()
+    assert s['grid_ok'] is True and s['grid_servers'] == int(topo) and not _restarted(calls)
+
+
+def test_grid_is_not_judged_while_this_host_is_in_the_minority(box):
+    box.setup(cluster_json=IGN)
+    for _ in range(3):
+        calls = box(TOPO='1', ACTIVE=IGN_ACTIVE, REACH='10.99.0.3/4222')
+    assert box.cstate()['grid_ok'] is True and not _restarted(calls)
+
+
+def test_no_ignite_unit_named_means_no_grid_check(box):
+    for _ in range(3):
+        calls = box(TOPO='1')
+    assert box.cstate()['grid_servers'] is None and 'journalctl' not in calls
+
+
+def test_a_stopped_ignite_unit_is_not_judged(box):
+    box.setup(cluster_json=IGN)
+    for _ in range(3):
+        calls = box(TOPO='1')                                  # tak-ignite not active
+    assert box.cstate()['grid_ok'] is True and not _restarted(calls)
+
+
+def test_ignite_unit_name_is_validated(box):
+    box.setup(cluster_json=dict(IGN, ignite_unit='x; rm -rf /'))
+    box(TOPO='1', ACTIVE=IGN_ACTIVE)
+    assert box.cstate()['grid_servers'] is None
+
+
+# ── 4. same users as the other members ──────────────────────────────────────
+
+def _digest(box):
+    box()
+    return box.cstate()['userfile']
+
+
+def test_matching_users_agree_with_every_peer(box):
+    d = _digest(box)
+    calls = box(PEERS='10.99.0.1=%s 10.99.0.2=%s' % (d, d))
+    s = box.cstate()
+    assert (s['users_ok'], s['userfile_peers'], s['userfile_agree']) == (True, 2, 2)
+    assert 'http://10.99.0.3:8080/cluster' not in calls          # never asks itself
+
+
+def test_users_differing_from_every_peer_alert_once_and_never_restart(box):
+    _digest(box)
+    for _ in range(2):
+        calls = box(PEERS='10.99.0.1=aaaaaaaaaaaaaaaa 10.99.0.2=aaaaaaaaaaaaaaaa')
+        assert box.cstate()['users_ok'] is True                  # 3 checks in a row first
+    for _ in range(3):
+        calls = box(PEERS='10.99.0.1=aaaaaaaaaaaaaaaa 10.99.0.2=aaaaaaaaaaaaaaaa')
+        assert not _restarted(calls)
+    assert box.cstate()['users_ok'] is False
+    assert box.alerts.read_text().count('does not match the copy on any of the 2 other') == 1
+
+
+def test_one_agreeing_peer_is_enough(box):
+    d = _digest(box)
+    for _ in range(4):
+        box(PEERS='10.99.0.1=%s 10.99.0.2=aaaaaaaaaaaaaaaa' % d)
+    assert box.cstate()['users_ok'] is True
+
+
+def test_no_peer_answering_is_not_a_difference(box):
+    for _ in range(4):
+        box(PEERS='')
+    s = box.cstate()
+    assert s['users_ok'] is True and s['userfile_peers'] == 0
+
+
+def test_digest_ignores_layout_and_order_but_not_groups(box):
+    d1 = _digest(box)
+    box.setup(users=USERS.replace('<User identifier="user1"', '\n  <User   identifier="user1"')
+                         .replace('</UserAuthenticationFile>', '\n</UserAuthenticationFile>\n'))
+    assert _digest(box) == d1
+    reordered = ('<UserAuthenticationFile>'
+                 '<User identifier="user4" password="x"><groupList>RED</groupList></User>'
+                 '<User identifier="admin" password="x"><groupList>__ANON__</groupList></User>'
+                 '<User identifier="user1" password="x"><groupList>BLUE</groupList></User>'
+                 '</UserAuthenticationFile>')
+    box.setup(users=reordered)
+    assert _digest(box) == d1
+    box.setup(users=reordered.replace('RED', 'BLUE'))
+    assert _digest(box) != d1
+
+
+# ── library: a full restart of a primary ─────────────────────────────────────
+
+def test_full_restart_of_a_primary_starts_config_first(box, tmp_path):
+    box.setup(cluster_json={'role': 'primary', 'components': ['config', 'messaging', 'api', 'retention']})
+    (box.tak / 'logs' / 'takserver-config.log').write_text('old line\nStarted TAK Server config Microservice\n')
+    probe = tmp_path / 'probe.sh'
+    probe.write_text('source %s\ngd_tak_restart\n' % (tmp_path / 'gd' / '_gd-tak-lib.sh'))
+    (tmp_path / 'uptime').write_text('5000.0 1.0\n')
+    env = {'PATH': '%s:/usr/bin:/bin' % (tmp_path / 'bin'), 'CALLS': str(tmp_path / 'calls.log'),
+           'CONFIG_LOG': str(box.tak / 'logs' / 'takserver-config.log')}
+    subprocess.run(['bash', str(probe)], check=True, env=env, timeout=60)
+    calls = (tmp_path / 'calls.log').read_text()
+    assert _restarted(calls) == [
+        'systemctl stop takserver-retention', 'systemctl stop takserver-api', 'systemctl stop takserver-messaging',
+        'systemctl stop takserver-config', 'systemctl start takserver-config', 'systemctl start takserver-messaging',
+        'systemctl start takserver-api', 'systemctl start takserver-retention']
+    assert 'takserver ' not in calls.replace('takserver-', '')   # never takserver.service
+    assert not (box.tak / 'work').exists()
+
+
+# ── the existing monitors on a cluster member ───────────────────────────────
+
+def test_process_watch_expects_only_this_members_components(box):
+    calls = box('process', PROCS='spring.profiles.active=messaging spring.profiles.active=api')
+    assert not _restarted(calls)
+    assert not (box.state / 'process_fail_count').exists()
+
+
+def test_process_watch_restarts_a_member_the_cluster_way(box):
+    (box.state / 'process_fail_count').write_text('2\n')
+    calls = box('process', PROCS='spring.profiles.active=api')
+    assert 'systemctl stop takserver-messaging' in _lines(calls)
+    assert 'systemctl start takserver-messaging' in _lines(calls)
+    assert 'systemctl start takserver' not in _lines(calls)
+    assert 'Missing Processes: messaging' in box.alerts.read_text()
+
+
+def test_process_watch_still_runs_on_a_member_with_takserver_service_inactive(box):
+    # Before: gd_tak_running asked takserver.service, which a member never runs, and stood down.
+    calls = box('process', PROCS='')
+    assert (box.state / 'process_fail_count').read_text().strip() == '1'
+
+
+def test_8089_watch_checks_the_messaging_unit(box):
+    calls = box('8089')
+    assert 'systemctl is-active --quiet takserver-messaging' in _lines(calls)
+    assert 'systemctl is-active --quiet takserver' not in _lines(calls)
+
+
+# ── health endpoint ──────────────────────────────────────────────────────────
+
+@pytest.fixture
+def health(tmp_path, monkeypatch):
+    # No __pycache__ next to the Guard Dog scripts: other tests read every file in there.
+    monkeypatch.setattr(sys, 'dont_write_bytecode', True)
+    spec = importlib.util.spec_from_file_location('gd_health', GD / 'tak-health-endpoint.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cc = tmp_path / 'CoreConfig.xml'
+    st = tmp_path / 'cluster-state.json'
+    monkeypatch.setattr(mod, 'CORECONFIG', str(cc))
+    monkeypatch.setattr(mod, 'CLUSTER_STATE', str(st))
+    asked = []
+
+    class R:
+        def __init__(self, rc, out=''):
+            self.returncode, self.stdout = rc, out
+
+    def fake_run(cmd, **kw):
+        asked.append(cmd)
+        if cmd[:2] == ['systemctl', 'is-active']:
+            return R(0 if cmd[2] == 'takserver-messaging' else 3)
+        if cmd[0] == 'ss':
+            return R(0, 'LISTEN 0 4096 *:8089 *:*')
+        return R(0)
+    monkeypatch.setattr(mod, '_run', fake_run)
+    mod._conf = {}
+    mod.cc, mod.st, mod.asked = cc, st, asked
+    return mod
+
+
+def test_health_on_a_member_asks_for_messaging_not_takserver(health):
+    health.cc.write_text(CLUSTER_CC % NATS3)
+    checks = health.run_checks()
+    assert checks['takserver'] is True and checks['healthy'] is True
+    assert ['systemctl', 'is-active', 'takserver-messaging'] in health.asked
+
+
+def test_health_single_server_unchanged(health):
+    health.cc.write_text('<Configuration/>')
+    checks = health.run_checks()
+    assert checks['takserver'] is False and 'cluster_quorum' not in checks
+    assert ['systemctl', 'is-active', 'takserver'] in health.asked
+
+
+@pytest.mark.parametrize('state,healthy', [
+    ({'quorum_ok': True, 'nats_link_ok': True, 'grid_ok': False}, False),
+    ({'quorum_ok': False, 'nats_link_ok': True}, False),
+    ({'quorum_ok': True, 'nats_link_ok': False}, False),
+    ({'quorum_ok': True, 'nats_link_ok': True, 'users_ok': False}, True),
+])
+def test_health_follows_the_cluster_watch(health, state, healthy):
+    health.cc.write_text(CLUSTER_CC % NATS3)
+    health.st.write_text(json.dumps(dict(state, at=time.time())))
+    assert health.run_checks()['healthy'] is healthy
+
+
+@pytest.mark.parametrize('content', [None, 'not json', json.dumps({'at': 0, 'quorum_ok': False})])
+def test_health_ignores_a_missing_or_stale_cluster_state(health, content):
+    health.cc.write_text(CLUSTER_CC % NATS3)
+    if content is not None:
+        health.st.write_text(content)
+    assert health.run_checks()['healthy'] is True
+
+
+def test_cluster_endpoint_publishes_only_safe_fields(health):
+    health.cc.write_text(CLUSTER_CC % NATS3)
+    health.st.write_text(json.dumps({'at': 1, 'userfile': 'abc', 'quorum_ok': True, 'secret': 'x'}))
+    assert health.cluster_state_public() == {'at': 1, 'userfile': 'abc', 'quorum_ok': True}
+
+
+def test_cluster_endpoint_is_absent_on_a_single_server(health):
+    health.cc.write_text('<Configuration/>')
+    assert health.cluster_state_public() is None
