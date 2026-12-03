@@ -61,6 +61,82 @@ Guard Dog is designed so that **a restart does not trigger another monitor to re
 - **4GB swap**  
   On deploy, Guard Dog ensures a 4GB swap file exists at `/swapfile` (create if missing, enable and add to `/etc/fstab`). This matches the reference TAK Server Hardening script and helps memory stability under load (reduces OOM risk during spikes).
 
+## TAK Server cluster members
+
+A native TAK Server cluster (several TAK hosts sharing one database, Ignite and NATS, off
+Kubernetes) changes three things for Guard Dog. Nothing changes on a single server: every
+cluster branch below is taken only when TAK's own `CoreConfig.xml` has
+`<cluster enabled="true">` without `kubernetes="true"`.
+
+**1. Which units count.** A member runs TAK's components as their own units
+(`takserver-config`, `-messaging`, `-api`, `-retention`, `-plugins`) and never
+`takserver.service`: that unit starts config, messaging and api together, and messaging can
+then wait forever for a config service that is still starting; on a secondary it would also
+start a config service that must not run there. Guard Dog used to treat the inactive
+`takserver.service` as an operator stop and skip every TAK check, and `/health` answered 503
+on every member of a working cluster. Now, on a member:
+
+- "TAK is running" means `takserver-messaging` is active, and its start time is the one the
+  startup grace counts from.
+- The Process monitor expects only the components this member runs.
+- Every restart (Port 8089, Process, OOM) restarts this member's components in TAK's order:
+  config first and the rest once it reports started; on a secondary, messaging only once
+  the primary's 8443 answers. Only those JVMs are killed, never everything the `tak` user
+  runs (a standalone Ignite server may run as `tak`).
+- At boot, `takserver.service` skips itself (a drop-in, `cluster-member.conf`, with an
+  `ExecCondition` on `tak-cluster-start.sh condition`; the unit shows as skipped, not failed): Guard Dog's own
+  `tak-post-start.service` wants it, and it would start config, messaging and api at once,
+  and a config service on a secondary. `tak-cluster-start.service` starts this member's
+  components instead, in the order above, after this host's Ignite server
+  (`"ignite_unit"`) is up. Both are installed everywhere and change nothing on a single
+  server. infra-TAK's own Update still works on a member made standalone first: the
+  condition reads CoreConfig at every start.
+
+Which components a member runs is the deployment's to say, in `/etc/takguard/cluster.json`
+(root-owned; infra-TAK never writes it). Without it a member is taken to run messaging and
+api only, so Guard Dog never starts a config service where there should be none.
+
+```json
+{"role": "primary",   "components": ["config", "messaging", "api", "retention"]}
+{"role": "secondary", "components": ["messaging", "api"], "primary": "10.0.0.20",
+ "ignite_unit": "tak-ignite"}
+```
+
+**2. The Cluster monitor** (`tak-cluster-watch.sh`, `takclusterguard.timer`, every minute).
+Installed on every box; it does nothing unless the box is a cluster member. Its verdict is
+in `/var/lib/takguard/cluster-state.json` and at `http://<member>:8080/cluster`.
+
+Use an odd number of members (3, 5). With an even number, a split into two halves leaves
+each side exactly half: both fail the quorum and drain, and no member serves through the
+load balancer until the split heals.
+
+| Check | Signal | On failure |
+|---|---|---|
+| **Quorum** | How many of the NATS servers in CoreConfig's `natsURL` (one per TAK host) accept a connection from this host | Fewer than half, 2 checks in a row: `/health` answers **503** so the load balancer moves this host's clients to the majority side; alert. **TAK is not stopped.** Enforced only with 3 or more members: with 2, both sides of any split are a minority. Reaching none at all is a NATS outage, not a split, and never fails it. |
+| **NATS link** | messaging's JVM has an established connection to a NATS port | None while a NATS server is reachable: `/health` 503 from the 2nd check, **restart `takserver-messaging`** at the 3rd (TAK's NATS client gives up for good after about two minutes without a server and does not reconnect; CoT between hosts then stays dead while CoT on each host keeps working). No NATS server reachable at all: alert only. |
+| **Grid** (only when `cluster.json` names `"ignite_unit"`, this host's Ignite server unit) | Servers in that unit's latest Ignite `Topology snapshot` | Fewer than half the members while this host reaches a majority, 2 checks in a row: `/health` 503, **restart the Ignite server, wait for it to join, then restart this member's TAK components**. Ignite never merges the grids a split leaves behind: without this, a host cut off for a couple of minutes stays in a grid of its own after the network heals, and CoT between it and the others stays dead. The majority side never sees this. |
+| **Same users** | A digest of this host's `UserAuthenticationFile.xml` (names, groups, roles, certificates, password hashes; not layout or order), compared with the other members' at `/cluster` | Differs from every member that answers, 3 checks in a row: **alert only**. When no other member answers, the state says `"users": "unknown"`: the members need port 8080 from each other (Guard Dog's own firewall rule admits only the console and the load balancers you allow). |
+
+Restarts follow the rules above: 15 minutes after boot, 10 after TAK started, 15 between
+restarts, the shared lock and the cap of 3 a day; none while this host is in the minority.
+
+**Why the user check only alerts.** In cluster mode each messaging process loads its own
+copy of the user file when it starts. User changes made later reach the running messaging
+processes as messages, and each member's API process writes to disk whatever copy it pulls
+from some messaging node. The copies drift, and a member that restarts serves whatever its
+copy holds; one that started before its copy arrived keeps the old users even though the
+file on disk is right (that case is not visible from outside TAK at all). Guard Dog cannot
+tell which copy is right, and a restart can load the wrong one as easily as the right one.
+The cure is in the deployment: keep users in LDAP (Authentik), or copy one user file to
+every member before its messaging starts.
+
+**3. Health endpoint.** On a member `/health` checks `takserver-messaging` instead of
+`takserver.service`, and adds `cluster_quorum`, `cluster_nats_link` and `cluster_grid` from the Cluster
+monitor. A state older than 3 minutes (the monitor stopped, or never ran) is ignored, never
+counted as a failure: a stalled monitor must not take every member out of a load balancer
+at once. A load balancer in front of the members should check `http://<member>:8080/health`
+(allow port 8080 from the load balancers, and from the other members for the user check).
+
 ## Health endpoint
 
 Guard Dog runs a small HTTP service on **port 8080**. The path `/health` returns 200 when TAK Server is considered healthy (port 8089 and processes). infra-TAK's Caddy config also exposes this as `https://<infratak-host>/health`, so Uptime Robot can check over normal HTTPS/443 without opening 8080 publicly. **Use that URL as-is (no port)** in Uptime Robot.
@@ -132,7 +208,7 @@ The **Updates** monitor (under Monitors) runs every **6 hours** and checks for n
 
 ## Scope
 
-Guard Dog monitors **TAK Server** (port 8089, processes, PostgreSQL, CoT DB size, OOM, disk, network, certificate, Root CA / Intermediate CA). When installed, Guard Dog also monitors Authentik, MediaMTX, Node-RED, and CloudTAK (alert and restart on failure). For those, use each module's page for status and the **health endpoint + Uptime Robot** for outside-in checks. Re-deploy Guard Dog to add monitors for services you install later.
+Guard Dog monitors **TAK Server** (port 8089, processes, PostgreSQL, CoT DB size, OOM, disk, network, certificate, Root CA / Intermediate CA, and on a cluster member quorum, the NATS link and the user file; see [TAK Server cluster members](#tak-server-cluster-members)). When installed, Guard Dog also monitors Authentik, MediaMTX, Node-RED, and CloudTAK (alert and restart on failure). For those, use each module's page for status and the **health endpoint + Uptime Robot** for outside-in checks. Re-deploy Guard Dog to add monitors for services you install later.
 
 ## Certificate Rotation Workflow
 

@@ -61,7 +61,12 @@ gd_is_container() { [ "$GD_TAK_MODE" = "container" ]; }
 # `nc -z host port` exited 127 on every call there — a false "port down" that drove
 # an endless LDAP-recreate loop on Rocky. bash /dev/tcp is a builtin, identical on
 # Ubuntu / RHEL / ARM. Usage: gd_tcp_up 127.0.0.1 389  -> rc 0 if accepting connects.
-gd_tcp_up() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+# The host and port are checked first: they go into a `bash -c` string, and some come
+# from CoreConfig (natsURL, the JDBC URL), which the tak user can write.
+gd_tcp_up() {
+  [[ "$1" =~ ^[A-Za-z0-9.:_-]{1,253}$ && "$2" =~ ^[0-9]{1,5}$ ]] || return 1
+  timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null
+}
 
 # v10.1.55 (W5): does the Authentik LDAP outpost actually RESOLVE GROUPS?
 #
@@ -302,11 +307,221 @@ gd_db_restart() {
   fi
 }
 
+# --- TAK Server cluster mode (native, off Kubernetes) ------------------------
+# A TAK Server cluster member runs TAK's components as their own units
+# (takserver-config, -messaging, -api, -retention, -plugins), NOT takserver.service:
+# that unit starts config, messaging and api at once, and on a cluster member
+# messaging can then wait forever in CoreConfigFacade.getRemoteConfiguration for a
+# config service that is still starting. A secondary runs no config at all, and
+# takserver.service would start one. So on a cluster member takserver.service is
+# inactive by design, and every check keyed on it reads "operator stopped TAK" and
+# stands down: measured on a three-host lab, Guard Dog skipped every TAK check on
+# every host and /health answered 503 on all three while they served clients.
+#
+# Ground truth, as gd_db_host does: cluster mode is what TAK's OWN CoreConfig says
+# (<cluster enabled="true"> without kubernetes="true"). Which components THIS host
+# runs is the deployment's to say, in /etc/takguard/cluster.json; infra-TAK never
+# writes it. Absent, a member is taken to run messaging + api only (the smallest
+# member, and the safe guess: Guard Dog then never starts a config service on a
+# host that should not have one).
+#
+#   {"role": "primary", "components": ["config", "messaging", "api", "retention"]}
+#   {"role": "secondary", "components": ["messaging", "api"], "primary": "10.0.0.20",
+#    "ignite_unit": "tak-ignite"}
+#
+# "primary" (secondaries only) is the address whose 8443 must answer before a
+# secondary's messaging is started, so a restart does not land in that same wait.
+# "ignite_unit" names this host's own Ignite SERVER unit, when it has one; the cluster
+# monitor then watches that server's topology (see tak-cluster-watch.sh).
+# "nats" lists every member's NATS server ("10.0.0.20:4222", port 4222 when none is
+# given); the cluster monitor counts members and the quorum from it. Absent, it reads
+# them from CoreConfig's natsURL. List them here when natsURL names one host-local
+# name on every member (nats://tak-nats:4222, resolved per host to its own NATS): TAK
+# serves the primary's CoreConfig to every messaging process, so a per-host natsURL is
+# not possible, and with all servers listed jnats picks one at random, often another
+# host's.
+GD_CLUSTER_FILE="${GD_CLUSTER_FILE:-/etc/takguard/cluster.json}"
+GD_CORECONFIG="${GD_CORECONFIG:-/opt/tak/CoreConfig.xml}"
+GD_CLUSTER_ROLE="secondary"
+GD_CLUSTER_COMPONENTS="messaging api"
+GD_CLUSTER_PRIMARY=""
+GD_CLUSTER_IGNITE_UNIT=""
+GD_CLUSTER_NATS=""
+if [ -f "$GD_CLUSTER_FILE" ]; then
+  {
+    IFS= read -r _gd_crole
+    IFS= read -r _gd_ccomp
+    IFS= read -r _gd_cprim
+    IFS= read -r _gd_cign
+    IFS= read -r _gd_cnats
+  } < <(python3 - "$GD_CLUSTER_FILE" <<'PY'
+import json, re, sys
+role, comps, prim, ign, nats = "secondary", ["messaging", "api"], "", "", []
+try:
+    with open(sys.argv[1]) as f:
+        c = json.load(f)
+    if c.get("role") in ("primary", "secondary"):
+        role = c["role"]
+    order = ["config", "messaging", "api", "retention", "plugins"]
+    got = [x for x in order if x in (c.get("components") or [])]
+    if "messaging" in got:          # a member without messaging is not a member
+        comps = got
+    p = str(c.get("primary") or "")
+    if re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", p):
+        prim = p
+    u = str(c.get("ignite_unit") or "")
+    if re.fullmatch(r"[A-Za-z0-9_.@-]{1,100}", u) and not u.startswith("takserver"):
+        ign = u
+    for n in c.get("nats") or []:
+        m = re.fullmatch(r"([A-Za-z0-9.-]{1,253})(?::([0-9]{1,5}))?", str(n))
+        if m:
+            nats.append("%s:%s" % (m.group(1), m.group(2) or "4222"))
+except Exception:
+    pass
+print(role); print(" ".join(comps)); print(prim); print(ign); print(" ".join(nats))
+PY
+  )
+  GD_CLUSTER_ROLE="${_gd_crole:-secondary}"
+  GD_CLUSTER_COMPONENTS="${_gd_ccomp:-messaging api}"
+  GD_CLUSTER_PRIMARY="${_gd_cprim:-}"
+  GD_CLUSTER_IGNITE_UNIT="${_gd_cign:-}"
+  GD_CLUSTER_NATS="${_gd_cnats:-}"
+  unset _gd_crole _gd_ccomp _gd_cprim _gd_cign _gd_cnats
+fi
+
+# gd_cluster_element -> TAK's <cluster ...> start tag from CoreConfig, on one line, or
+# nothing. Outside comments (a commented-out example is not the configuration), and the
+# tag may span lines. The same as cluster_element() in tak-health-endpoint.py, so the
+# watches and /health always agree on whether this is a cluster member.
+gd_cluster_element() {
+  python3 - "$GD_CORECONFIG" <<'PY' 2>/dev/null
+import re, sys
+try:
+    text = open(sys.argv[1], errors="replace").read()
+except Exception:
+    sys.exit(0)
+text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+m = re.search(r"<cluster\s[^>]*>", text)
+if m:
+    print(" ".join(m.group(0).split()))
+PY
+}
+
+# gd_cluster_mode -> 0 when this native TAK Server is a cluster member off Kubernetes.
+gd_cluster_mode() {
+  gd_is_container && return 1
+  local _el; _el="$(gd_cluster_element)"
+  case "$_el" in *'enabled="true"'*) ;; *) return 1 ;; esac
+  case "$_el" in *'kubernetes="true"'*) return 1 ;; esac
+  return 0
+}
+
+# gd_nats_endpoints -> one "host port" line per member's NATS server: cluster.json's
+# "nats" when set, else CoreConfig's natsURL (nats://a:4222,nats://b:4222). Port 4222
+# when the URL names none.
+gd_nats_endpoints() {
+  if [ -n "$GD_CLUSTER_NATS" ]; then
+    printf '%s\n' $GD_CLUSTER_NATS | sed 's/:/ /'
+    return
+  fi
+  # Only names and addresses go on: CoreConfig is the tak user's to write, and these
+  # end up in gd_tcp_up (same rule as cluster.json's "nats").
+  gd_cluster_element | grep -oP 'natsURL="\K[^"]*' | tr ',' '\n' \
+    | sed -nE 's#^[[:space:]]*[a-z]+://([^@/]*@)?(\[[^]]*\]|[^:/[:space:]]+)(:([0-9]+))?.*#\2 \4#p' \
+    | awk '{ print $1, ($2 == "" ? 4222 : $2) }' \
+    | grep -E '^[A-Za-z0-9.-]{1,253} [0-9]{1,5}$'
+}
+
+# gd_cluster_has <component> -> 0 when this member runs that component.
+gd_cluster_has() { [[ " $GD_CLUSTER_COMPONENTS " == *" $1 "* ]]; }
+
+# gd_tak_component_pattern <component> -> the pgrep -f pattern of its JVM.
+gd_tak_component_pattern() {
+  case "$1" in
+    messaging|api|config) echo "spring.profiles.active=$1" ;;
+    plugins)   echo "takserver-pm.jar" ;;
+    retention) echo "takserver-retention.jar" ;;
+  esac
+}
+
+# gd_tak_unit -> the unit whose state means "TAK Server is running here".
+gd_tak_unit() {
+  if gd_cluster_mode; then echo takserver-messaging; else echo takserver; fi
+}
+
+# gd_cluster_wait_config <log line mark> -> wait (up to 5 min) for a NEW "Started TAK
+# Server config Microservice" line. A rotated log (shorter than the mark) is read whole.
+gd_cluster_wait_config() {
+  local _mark="${1:-0}" _log=/opt/tak/logs/takserver-config.log _i _n
+  for _i in $(seq 1 60); do
+    _n=$(cat "$_log" 2>/dev/null | wc -l)
+    [ "$_n" -lt "$_mark" ] 2>/dev/null && _mark=0
+    tail -n +"$((_mark + 1))" "$_log" 2>/dev/null | grep -q "Started TAK Server config Microservice" && return 0
+    sleep 5
+  done
+  return 1
+}
+
+# gd_cluster_start <component...> -> start components in TAK's order: config first, and
+# the rest only once it serves; on a secondary, only once the primary's 8443 answers.
+# Neither wait is fatal: after 5 minutes the rest start anyway (and log why).
+gd_cluster_start() {
+  local _c _mark _i
+  # This host's Ignite server (cluster.json "ignite_unit") first: TAK's processes are its
+  # clients. At boot it may still be starting.
+  if [ -n "$GD_CLUSTER_IGNITE_UNIT" ]; then
+    for _i in $(seq 1 24); do
+      systemctl is-active --quiet "$GD_CLUSTER_IGNITE_UNIT" && break
+      sleep 5
+    done
+  fi
+  if [[ " $* " == *" config "* ]]; then
+    _mark=$(cat /opt/tak/logs/takserver-config.log 2>/dev/null | wc -l)
+    systemctl start takserver-config
+    gd_cluster_wait_config "$_mark" \
+      || logger -t takguard "cluster: config did not report started in 5 min; starting the rest anyway" 2>/dev/null
+  elif [ -n "$GD_CLUSTER_PRIMARY" ]; then
+    for _i in $(seq 1 60); do
+      gd_tcp_up "$GD_CLUSTER_PRIMARY" 8443 && break
+      sleep 5
+    done
+  fi
+  for _c in messaging api retention plugins; do
+    [[ " $* " == *" $_c "* ]] && systemctl start "takserver-$_c"
+  done
+  return 0
+}
+
+# gd_cluster_stop <component...> -> stop the units, then kill what is left of THOSE
+# JVMs only. Not `pkill -u tak`: a standalone Ignite server or a second TAK component
+# kept running on purpose may belong to the same user.
+gd_cluster_stop() {
+  local _c _p
+  for _c in plugins retention api messaging config; do
+    [[ " $* " == *" $_c "* ]] && systemctl stop "takserver-$_c"
+  done
+  sleep 2
+  for _c in "$@"; do
+    _p="$(gd_tak_component_pattern "$_c")"
+    [ -n "$_p" ] && pkill -9 -u tak -f "$_p" 2>/dev/null
+  done
+  sleep 1
+  return 0
+}
+
+# gd_tak_component_restart <component...> -> restart only those components of this member.
+gd_tak_component_restart() {
+  gd_cluster_stop "$@"
+  gd_cluster_start "$@"
+}
+
 # --- TAK Server lifecycle / process inspection ------------------------------
 # gd_tak_running   -> 0 if TAK Server is up (native unit OR takserver container)
 gd_tak_running() {
   if gd_is_container; then
     [ "$(docker inspect -f '{{.State.Running}}' "$GD_TAK_CONTAINER" 2>/dev/null)" = "true" ]
+  elif gd_cluster_mode; then
+    systemctl is-active --quiet takserver-messaging 2>/dev/null
   else
     systemctl is-active --quiet takserver 2>/dev/null
   fi
@@ -335,6 +550,15 @@ gd_tak_pgrep() {
 gd_tak_restart() {
   if gd_is_container; then
     docker restart "$GD_TAK_CONTAINER" >/dev/null 2>&1
+  elif gd_cluster_mode; then
+    # Every component this member runs, in order. /opt/tak/work is this host's Ignite
+    # CLIENT state in cluster mode (the data lives on the Ignite servers), so it is
+    # cleared as on a single server.
+    # shellcheck disable=SC2086
+    gd_cluster_stop $GD_CLUSTER_COMPONENTS
+    rm -rf /opt/tak/work
+    # shellcheck disable=SC2086
+    gd_cluster_start $GD_CLUSTER_COMPONENTS
   else
     systemctl stop takserver
     sleep 2
@@ -351,6 +575,9 @@ gd_tak_restart() {
 gd_tak_stop() {
   if gd_is_container; then
     docker stop "$GD_TAK_CONTAINER" >/dev/null 2>&1
+  elif gd_cluster_mode; then
+    # shellcheck disable=SC2086
+    gd_cluster_stop $GD_CLUSTER_COMPONENTS
   else
     systemctl stop takserver
   fi
@@ -358,6 +585,9 @@ gd_tak_stop() {
 gd_tak_start() {
   if gd_is_container; then
     docker start "$GD_TAK_CONTAINER" >/dev/null 2>&1
+  elif gd_cluster_mode; then
+    # shellcheck disable=SC2086
+    gd_cluster_start $GD_CLUSTER_COMPONENTS
   else
     systemctl start takserver
   fi
@@ -379,7 +609,7 @@ gd_tak_started_monotonic() {
     echo $(( uptime_sec - (now_epoch - started_epoch) ))
   else
     local mono
-    mono=$(systemctl show takserver --property=ActiveEnterTimestampMonotonic --value 2>/dev/null)
+    mono=$(systemctl show "$(gd_tak_unit)" --property=ActiveEnterTimestampMonotonic --value 2>/dev/null)
     [ -n "$mono" ] && [ "$mono" != "0" ] && echo $(( mono / 1000000 )) || echo ""
   fi
 }

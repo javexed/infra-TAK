@@ -52,7 +52,9 @@ if ! gd_tak_running; then
   # again and clients stayed off 8089 until someone noticed. `systemctl stop` leaves the
   # unit inactive, never failed, so an operator's stop is still left alone. Container
   # TAK runs with --restart=always and has no such state.
-  if gd_is_container || ! systemctl is-failed --quiet takserver 2>/dev/null; then
+  # Cluster member: the unit that holds the start is takserver-messaging, not takserver.
+  _unit=$(gd_tak_unit)
+  if gd_is_container || ! systemctl is-failed --quiet "$_unit" 2>/dev/null; then
     exit 0
   fi
   type gd_dbserver_standdown >/dev/null 2>&1 && gd_dbserver_standdown tak-process-watch && exit 0
@@ -66,9 +68,9 @@ if ! gd_tak_running; then
     exit 0
   fi
   TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-  _why=$(systemctl show takserver -p Result --value 2>/dev/null)
+  _why=$(systemctl show "$_unit" -p Result --value 2>/dev/null)
   echo "$TS | restart | TAK Server service failed to start (result=${_why:-unknown}) — starting it again" >> /var/log/takguard/restarts.log
-  logger -t takguard "takserver.service failed (result=${_why:-unknown}); starting it again" 2>/dev/null
+  logger -t takguard "$_unit.service failed (result=${_why:-unknown}); starting it again" 2>/dev/null
   SUBJ="TAK Server Start Failed on $SERVER_IDENTIFIER"
   BODY="TAK Server's service failed to start and was not running.
 
@@ -79,7 +81,7 @@ systemd result: ${_why:-unknown}
 Action taken: Guard Dog is starting TAK Server again (clean restart).
 This often follows a reboot on a busy box, when the first start runs out of time.
 
-Check: journalctl -b -u takserver --no-pager | tail -50
+Check: journalctl -b -u $_unit --no-pager | tail -50
 "
   echo -e "$BODY" | /opt/tak-guarddog/send-alert-email.sh "$SUBJ" "ALERT_EMAIL_PLACEHOLDER"
   if [ -f /opt/tak-guarddog/sms_send.sh ]; then
@@ -109,25 +111,21 @@ fi
 
 MISSING_PROCESSES=()
 
-if ! gd_tak_pgrep "spring.profiles.active=messaging"; then
-  MISSING_PROCESSES+=("messaging")
+# A cluster member runs only the components the deployment gave it (/etc/takguard/
+# cluster.json, see _gd-tak-lib.sh): a secondary has no config, retention or plugins,
+# and counting those as missing would restart a healthy member every few minutes.
+_EXPECTED="messaging api config plugins retention"
+_EXPECTED_HDR="Expected 5 processes:"
+if gd_cluster_mode; then
+  _EXPECTED="$GD_CLUSTER_COMPONENTS"
+  _EXPECTED_HDR="Expected processes on this cluster member: $(echo $_EXPECTED | tr ' ' ',')"
 fi
 
-if ! gd_tak_pgrep "spring.profiles.active=api"; then
-  MISSING_PROCESSES+=("api")
-fi
-
-if ! gd_tak_pgrep "spring.profiles.active=config"; then
-  MISSING_PROCESSES+=("config")
-fi
-
-if ! gd_tak_pgrep "takserver-pm.jar"; then
-  MISSING_PROCESSES+=("plugins")
-fi
-
-if ! gd_tak_pgrep "takserver-retention.jar"; then
-  MISSING_PROCESSES+=("retention")
-fi
+for _c in $_EXPECTED; do
+  if ! gd_tak_pgrep "$(gd_tak_component_pattern "$_c")"; then
+    MISSING_PROCESSES+=("$_c")
+  fi
+done
 
 # GH #739 / ops #1273: when `api` is the ONLY missing process on a native install, restart just
 # takserver-api. A full restart drops every device on 8089 and takes minutes; the API JVM
@@ -175,7 +173,7 @@ Service Status: Running (but incomplete)
 Missing Processes: $MISSING_LIST
 Consecutive failures: $FAIL_COUNT
 
-Expected 5 processes:
+$_EXPECTED_HDR
 - messaging (client connections)
 - api (web interface)
 - config (configuration)

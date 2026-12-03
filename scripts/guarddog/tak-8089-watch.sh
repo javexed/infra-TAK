@@ -1,6 +1,7 @@
 #!/bin/bash
 # v10.3.0 W12.d: stand down while the console restores a full-stack backup (see
-# gd_stack_restore_standdown in _gd-tak-lib.sh — this script does not source it).
+# gd_stack_restore_standdown in _gd-tak-lib.sh — inlined: this runs before the library is
+# sourced, below, and only for gd_cluster_mode).
 _sr="$(head -c 32 /var/lib/takguard/stack-restore 2>/dev/null | tr -cd '0-9')"
 [ -n "$_sr" ] && [ "$(date +%s)" -lt "$_sr" ] 2>/dev/null && exit 0
 
@@ -25,10 +26,21 @@ if [ "$UPTIME_SECS" -lt "$MIN_UPTIME_SECS" ]; then
   exit 0
 fi
 
+# A TAK Server cluster member runs takserver-messaging, not takserver.service (see
+# gd_cluster_mode in _gd-tak-lib.sh). Only that question is taken from the library;
+# a single server keeps every command below exactly as it was.
+_UNIT=takserver
+_CLUSTER=0
+if source /opt/tak-guarddog/_gd-tak-lib.sh 2>/dev/null && type gd_cluster_mode >/dev/null 2>&1 \
+   && gd_cluster_mode; then
+  _UNIT=takserver-messaging
+  _CLUSTER=1
+fi
+
 # TAK takes ~5 min to fully start; restarting during startup orphans Java processes.
 # Check actual service activation time (covers operator restart, systemd restart, Guard Dog restart).
 STARTUP_GRACE=600
-_tak_mono=$(systemctl show takserver --property=ActiveEnterTimestampMonotonic --value 2>/dev/null || echo "")
+_tak_mono=$(systemctl show "$_UNIT" --property=ActiveEnterTimestampMonotonic --value 2>/dev/null || echo "")
 if [ -n "$_tak_mono" ] && [ "$_tak_mono" != "0" ]; then
   _tak_age=$(( UPTIME_SECS - _tak_mono / 1000000 ))
   [ "$_tak_age" -ge 0 ] && [ "$_tak_age" -lt "$STARTUP_GRACE" ] && exit 0
@@ -45,7 +57,7 @@ if [ -f "$LAST_RESTART_FILE" ]; then
 fi
 
 # Only run if takserver is active
-systemctl is-active --quiet takserver || exit 0
+systemctl is-active --quiet "$_UNIT" || exit 0
 
 # Check if another monitor is already restarting
 if [ -f "$RESTART_LOCK" ]; then
@@ -167,12 +179,17 @@ date +%s > "$LAST_RESTART_FILE"
 echo $((_daily + 1)) > "$DAILY_COUNT_FILE"
 
 # Clean restart: stop → kill orphan Java processes → clear Ignite cache → start
-systemctl stop takserver
-sleep 2
-pkill -9 -u tak 2>/dev/null || true
-sleep 1
-rm -rf /opt/tak/work
-systemctl start takserver
+if [ "$_CLUSTER" = 1 ]; then
+  # This member's components only, config first (gd_tak_restart in _gd-tak-lib.sh).
+  gd_tak_restart
+else
+  systemctl stop takserver
+  sleep 2
+  pkill -9 -u tak 2>/dev/null || true
+  sleep 1
+  rm -rf /opt/tak/work
+  systemctl start takserver
+fi
 
 # Wait 30 seconds then remove lock
 sleep 30
