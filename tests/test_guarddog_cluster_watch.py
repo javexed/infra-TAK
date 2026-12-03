@@ -84,11 +84,18 @@ case " ${REACH-10.99.0.1/4222 10.99.0.2/4222 10.99.0.3/4222} " in *" $hp "*) exi
 exit 1
 '''
 
-# curl http://HOST:8080/cluster -> {"userfile": <digest>} from $PEERS ("host=digest host=digest").
+# curl http://HOST:8080/cluster -> {"userfile": <digest>[, "grid_servers": <n>]} from $PEERS
+# ("host=digest host=digest[:n]").
 CURL = r'''#!/bin/bash
 echo "curl $*" >> "$CALLS"
 url="${@: -1}"; h=${url#http://}; h=${h%%:*}
-for kv in $PEERS; do [ "${kv%%=*}" = "$h" ] && { printf '{"userfile": "%s"}' "${kv#*=}"; exit 0; }; done
+for kv in $PEERS; do
+  [ "${kv%%=*}" = "$h" ] || continue
+  v=${kv#*=}
+  case "$v" in *:*) printf '{"userfile": "%s", "grid_servers": %s}' "${v%%:*}" "${v#*:}" ;;
+               *)   printf '{"userfile": "%s"}' "$v" ;; esac
+  exit 0
+done
 exit 7
 '''
 
@@ -358,11 +365,15 @@ IGN = {'role': 'secondary', 'components': ['messaging', 'api'], 'ignite_unit': '
 IGN_ACTIVE = 'takserver-messaging tak-ignite'
 
 
+# The other two members, in the grid of two this host was left out of.
+SPLIT_PEERS = '10.99.0.1=aaaaaaaaaaaaaaaa:2 10.99.0.2=aaaaaaaaaaaaaaaa:2'
+
+
 def test_grid_of_one_after_a_split_rejoins_ignite_then_restarts_tak(box):
     box.setup(cluster_json=IGN)
-    calls = box(TOPO='1', ACTIVE=IGN_ACTIVE)
+    calls = box(TOPO='1', ACTIVE=IGN_ACTIVE, PEERS=SPLIT_PEERS)
     assert not _restarted(calls) and box.cstate()['grid_ok'] is True
-    calls = box(TOPO='1', ACTIVE=IGN_ACTIVE)
+    calls = box(TOPO='1', ACTIVE=IGN_ACTIVE, PEERS=SPLIT_PEERS)
     lines = _lines(calls)
     assert 'systemctl restart tak-ignite' in lines
     assert lines.index('systemctl restart tak-ignite') < lines.index('systemctl stop takserver-api')
@@ -375,9 +386,33 @@ def test_grid_of_one_after_a_split_rejoins_ignite_then_restarts_tak(box):
 def test_grid_failure_drains_health_before_the_restart(box):
     box.setup(cluster_json=IGN)
     (box.state / 'restart.lock').write_text('')
-    box(TOPO='1', ACTIVE=IGN_ACTIVE)
-    box(TOPO='1', ACTIVE=IGN_ACTIVE)
+    box(TOPO='1', ACTIVE=IGN_ACTIVE, PEERS=SPLIT_PEERS)
+    box(TOPO='1', ACTIVE=IGN_ACTIVE, PEERS=SPLIT_PEERS)
     assert box.cstate()['grid_ok'] is False
+
+
+# Adding members: this host's grid is one server because the others are still joining.
+# Nothing reports a bigger grid, so there is nothing to rejoin - restarting would only
+# take this host (seen: the primary, the only config node) down.
+@pytest.mark.parametrize('peers', ['', '10.99.0.1=aaaaaaaaaaaaaaaa 10.99.0.2=aaaaaaaaaaaaaaaa',
+                                   '10.99.0.1=aaaaaaaaaaaaaaaa:1 10.99.0.2=aaaaaaaaaaaaaaaa:1',
+                                   '10.99.0.1=aaaaaaaaaaaaaaaa:null 10.99.0.2=aaaaaaaaaaaaaaaa:null'])
+def test_grid_of_one_with_no_bigger_grid_elsewhere_is_left_alone(box, peers):
+    box.setup(cluster_json=IGN)
+    for _ in range(3):                        # every run: the old rule acted on the second
+        calls = box(TOPO='1', ACTIVE=IGN_ACTIVE, PEERS=peers)
+        s = box.cstate()
+        assert s['grid_ok'] is True and s['grid_servers'] == 1 and not _restarted(calls)
+        assert 'restart tak-ignite' not in calls
+
+
+def test_the_primary_alone_while_members_join_is_left_alone(box):
+    box.setup(cluster_json={'role': 'primary', 'components': ['config', 'messaging', 'api', 'retention'],
+                            'ignite_unit': 'tak-ignite'})
+    for _ in range(3):
+        calls = box(TOPO='1', ACTIVE='takserver-config ' + IGN_ACTIVE, PEERS='')
+        assert box.cstate()['grid_ok'] is True and not _restarted(calls)
+        assert 'restart tak-ignite' not in calls
 
 
 @pytest.mark.parametrize('topo', ['2', '3'])
