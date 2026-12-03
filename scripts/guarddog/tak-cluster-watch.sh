@@ -34,11 +34,15 @@
 #    network healed it stayed that way: NATS reconnected, quorum and /health were fine, and
 #    CoT between host-3 and the others stayed dead. Here: the server count in the unit's
 #    latest "Topology snapshot" line is less than half the members, while this host reaches
-#    a majority of them (the network is fine), 2 checks in a row -> /health 503, restart
-#    the Ignite server, wait for it to join, then restart this member's TAK components
-#    (its TAK processes are clients of the grid it left). The majority side never sees
-#    this: its grid still holds more than half. Measured cure: servers=3 again within
-#    seconds, CoT between all hosts again 80 s after the restart began.
+#    a majority of them (the network is fine), AND another member's /cluster reports a
+#    bigger grid that holds a majority (the grid this host was left out of exists), 2
+#    checks in a row -> /health 503, restart the Ignite server, wait for it to join, then
+#    restart this member's TAK components (its TAK processes are clients of the grid it
+#    left). The majority side never sees this: its grid still holds more than half.
+#    Measured cure: servers=3 again within seconds, CoT between all hosts again 80 s after
+#    the restart began. Without that evidence there is nothing to rejoin: a member alone
+#    while the others are still joining (seen adding members: the primary, the only config
+#    node, restarted itself and its messaging did not come back) is left alone.
 #
 # 4. DOES THIS HOST HAVE THE SAME USERS AS THE OTHERS?  Alert only, never a restart.
 #    In cluster mode each messaging process loads its OWN UserAuthenticationFile.xml at
@@ -194,6 +198,31 @@ fi
 NATS_FAILS=$(cat "$NATS_BAD" 2>/dev/null || echo 0)
 
 # ── 3. Is this host's Ignite server in the big grid? ───────────────────────
+# _is_self <host> -> 0 when <host> is one of this host's own addresses (a member named by
+# hostname is resolved).
+_is_self() {
+  local _a
+  _a=$(getent ahostsv4 "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')
+  ip -o addr show 2>/dev/null | grep -qwF "${_a:-$1}"
+}
+# _grid_elsewhere -> the biggest grid another member's /cluster reports, 0 when none does
+# (asked once per run, and only when this host's own grid looks left behind).
+_GRID_ELSEWHERE=""
+_grid_elsewhere() {
+  if [ -z "$_GRID_ELSEWHERE" ]; then
+    local _e _h _p _g
+    _GRID_ELSEWHERE=0
+    for _e in "${ENDPOINTS[@]}"; do
+      read -r _h _p <<< "$_e"
+      _is_self "$_h" && continue
+      _g=$(curl -s --max-time 4 "http://$_h:$HEALTH_PORT/cluster" 2>/dev/null \
+           | python3 -c 'import json,sys; v=json.load(sys.stdin).get("grid_servers"); print(v if type(v) is int else "")' 2>/dev/null)
+      case "$_g" in ''|*[!0-9]*) continue ;; esac
+      [ "$_g" -gt "$_GRID_ELSEWHERE" ] && _GRID_ELSEWHERE=$_g
+    done
+  fi
+  echo "$_GRID_ELSEWHERE"
+}
 GRID_SERVERS=null
 GRID_OK=true
 if [ -n "$GD_CLUSTER_IGNITE_UNIT" ] && [ "$QUORUM_ENFORCED" = true ] \
@@ -205,7 +234,8 @@ if [ -n "$GD_CLUSTER_IGNITE_UNIT" ] && [ "$QUORUM_ENFORCED" = true ] \
     # Judged only while this host reaches a majority: in a split, the split is the problem.
     # A strict minority: with an even number of members, two halves are each exactly
     # half, and restarting both would gain nothing (use an odd number, see GUARDDOG.md).
-    if [ $((_n * 2)) -lt "$MEMBERS" ] && [ "$REACHABLE" -gt 0 ] && [ $((REACHABLE * 2)) -gt "$MEMBERS" ]; then
+    if [ $((_n * 2)) -lt "$MEMBERS" ] && [ "$REACHABLE" -gt 0 ] && [ $((REACHABLE * 2)) -gt "$MEMBERS" ] \
+       && [ "$(_grid_elsewhere)" -gt "$_n" ] && [ $(( $(_grid_elsewhere) * 2 )) -gt "$MEMBERS" ]; then
       [ "$(_count "$GRID_BAD" up)" -ge "$GRID_CHECKS" ] && GRID_OK=false
     else
       _count "$GRID_BAD" reset >/dev/null
@@ -242,9 +272,7 @@ if [ -n "$USERFILE_DIGEST" ]; then
   _agree=0
   for _e in "${ENDPOINTS[@]}"; do
     read -r _h _p <<< "$_e"
-    # Not this host: one of its own addresses (a member named by hostname is resolved).
-    _a=$(getent ahostsv4 "$_h" 2>/dev/null | awk 'NR == 1 { print $1 }')
-    ip -o addr show 2>/dev/null | grep -qwF "${_a:-$_h}" && continue
+    _is_self "$_h" && continue
     _d=$(curl -s --max-time 4 "http://$_h:$HEALTH_PORT/cluster" 2>/dev/null \
          | python3 -c 'import json,sys; print(json.load(sys.stdin).get("userfile") or "")' 2>/dev/null)
     case "$_d" in ''|*[!0-9a-f]*) continue ;; esac
