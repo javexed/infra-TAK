@@ -33171,7 +33171,8 @@ def guarddog_uninstall():
     # written on two-server boxes and restarted by every console update. Stopped and disabled here, their
     # files removed below, the scripts last. Nothing else is touched: Disable and Enable leave these alone.
     extra_units = ['tak-metrics-collector.service', 'tak-post-start.service', 'takrestartwatch.service',
-                   'takwerx-setup-ap.service', 'takremotedbauthguard.timer']
+                   'takwerx-setup-ap.service', 'takremotedbauthguard.timer',
+                   'tak-cluster-start.service']
     for u in extra_units:
         subprocess.run(_sudo_wrap(['systemctl', 'stop', u]), capture_output=True, timeout=30)
         subprocess.run(_sudo_wrap(['systemctl', 'disable', u]), capture_output=True, timeout=5)
@@ -33189,7 +33190,6 @@ def guarddog_uninstall():
     for name in timers + [u for u in extra_units if u.endswith('.timer')] + services_extra:
         # v10.0.5 non-root: /etc/systemd/system is root-owned — remove via broker.
         subprocess.run(_sudo_wrap(['rm', '-f', os.path.join('/etc/systemd/system', name)]), capture_output=True)
-    subprocess.run(_sudo_wrap(['systemctl', 'disable', 'tak-cluster-start.service']), capture_output=True, timeout=5)
     subprocess.run(_sudo_wrap(['rm', '-f', '/etc/systemd/system/takserver.service.d/cluster-member.conf']), capture_output=True)
     if os.path.exists('/opt/tak-guarddog'):
         subprocess.run(_sudo_wrap(['rm', '-rf', '/opt/tak-guarddog']), capture_output=True, timeout=30)
