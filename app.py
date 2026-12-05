@@ -2248,6 +2248,86 @@ def ensure_sso_session_current():
         session.clear()
 
 
+# --------------------------------------------------------------------------
+# TAK Server cluster members
+# --------------------------------------------------------------------------
+# A native TAK Server cluster (CoreConfig <cluster enabled="true">, not Kubernetes) shares
+# its CA, users, database and configuration across every member, and is started in order
+# (Ignite servers, config node, then messaging/API). The console on a member sees one host:
+# rotating that host's CA, upgrading or uninstalling its TAK, restarting it on its own or
+# rewriting its CoreConfig breaks the cluster. On a member the console refuses those
+# actions and its CoreConfig self-repairs stand down; cluster changes are made on every
+# member by the cluster's own tooling. Anything else - a single server, two server, a
+# container install, an unreadable CoreConfig - reads as "not a member": nothing changes.
+_TAK_CLUSTER_CORECONFIGS = ('/opt/tak/CoreConfig.xml', '/opt/tak/conf/CoreConfig.xml')
+_TAK_CLUSTER_TAG = re.compile(r'<cluster(?=[\s/>])[^>]*>')
+_tak_cluster_cache = {'at': 0.0, 'member': False}
+
+
+def _tak_cluster_member():
+    """True when this host is a member of a native TAK Server cluster. Cached for 30 s."""
+    now = time.monotonic()
+    if _tak_cluster_cache['at'] and now - _tak_cluster_cache['at'] < 30:
+        return _tak_cluster_cache['member']
+    member = False
+    try:
+        if not _tak_is_container():
+            for path in _TAK_CLUSTER_CORECONFIGS:
+                try:
+                    cc = _read_priv(path) or ''
+                except Exception:
+                    continue
+                if isinstance(cc, (bytes, bytearray)):
+                    cc = cc.decode('utf-8', 'replace')
+                tag = _TAK_CLUSTER_TAG.search(cc)
+                if (tag and re.search(r'\benabled\s*=\s*"true"', tag.group(0))
+                        and not re.search(r'\bkubernetes\s*=\s*"true"', tag.group(0))):
+                    member = True
+                    break
+    except Exception:
+        member = False
+    _tak_cluster_cache.update(at=now, member=member)
+    return member
+
+
+# Changes that act on this host alone: refused on a cluster member (POST/DELETE only; the
+# matching status and log GETs stay readable). A trailing '/' covers everything under it.
+_TAK_CLUSTER_REFUSED = (
+    '/api/takserver/rotate-intca', '/api/takserver/rotate-rootca', '/api/takserver/revoke-old-ca',
+    '/api/takserver/server-cert/fix', '/api/takserver/server-cert/signer',
+    '/api/takserver/create-client-cert', '/api/takserver/webadmin-password',
+    '/api/takserver/update', '/api/takserver/58-migrate', '/api/takserver/rollback',
+    '/api/takserver/uninstall', '/api/takserver/purge-failed-install', '/api/deploy/takserver',
+    '/api/takserver/control', '/api/takserver/update-config', '/api/takserver/set-heap',
+    '/api/takserver/security-config', '/api/takserver/connect-ldap',
+    '/api/takserver/external-db/provision', '/api/takserver/two-server/',
+    '/api/takserver/reindex', '/api/takserver/vacuum',
+    '/api/takserver/plugins/', '/api/upload/takserver-plugin',
+    '/api/takserver/snapshot/upload', '/api/console/uninstall-all',
+)
+
+
+def _tak_cluster_refused_path(path):
+    if path.startswith('/api/console/stack-backup/') and path.endswith('/restore'):
+        return True
+    return any(path.startswith(p) if p.endswith('/') else path == p for p in _TAK_CLUSTER_REFUSED)
+
+
+@app.before_request
+def refuse_single_host_changes_on_a_cluster_member():
+    # Signed-in requests only: anyone else gets the route's own 401, and learns nothing.
+    if request.method not in ('POST', 'DELETE') or not session.get('authenticated'):
+        return None
+    if not _tak_cluster_refused_path(request.path) or not _tak_cluster_member():
+        return None
+    return jsonify({
+        'error': ('This host is a member of a TAK Server cluster (CoreConfig <cluster enabled="true">). '
+                  'This action changes this host alone and would break the cluster, so the console '
+                  'does not do it here. Make the change on every member with the cluster\'s own tooling.'),
+        'cluster_member': True,
+    }), 409
+
+
 @app.after_request
 def apply_security_headers(response):
     """Baseline browser hardening headers with compatibility for current inline-heavy UI."""
@@ -99582,6 +99662,8 @@ def _resync_ldap_credential_to_coreconfig():
     Returns (changed: bool, message: str).
     """
     import re as _re
+    if _tak_cluster_member():
+        return False, 'cluster_member'  # the cluster's CoreConfig is changed on every member
     settings = load_settings()
     coreconfig = '/opt/tak/CoreConfig.xml'
     env_pass = _get_authentik_env_value(settings, 'AUTHENTIK_BOOTSTRAP_LDAPSERVICE_PASSWORD')
@@ -136167,6 +136249,8 @@ def _heal_takserver_coreconfig_step8():
     requires the matching cert artifact to exist on disk. The 8089 auth="x509"
     gap is WARN-only (rewriting auth semantics of a live port is riskier than the
     gap; the deploy-path hard-fail prevents new cases)."""
+    if _tak_cluster_member():
+        return None  # a cluster's CoreConfig is the cluster's to change, on every member
     try:
         if subprocess.run(_sudo_wrap(['test', '-f', '/opt/tak/CoreConfig.xml']),
                           capture_output=True, timeout=10).returncode != 0:
