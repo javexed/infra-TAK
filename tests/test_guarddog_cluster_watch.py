@@ -995,7 +995,7 @@ def test_a_member_checks_as_often_as_it_counts_and_any_other_box_does_not(box, t
     box.every(20)
     dropin = tmp_path / 'systemd' / 'takclusterguard.timer.d' / 'cluster-member.conf'
     calls = box()
-    assert dropin.read_text() == '[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec=20s\nAccuracySec=1s\n'
+    assert dropin.read_text() == '[Timer]\nOnUnitActiveSec=\nOnActiveSec=5min\nOnUnitActiveSec=20s\nAccuracySec=1s\n'
     assert 'systemctl daemon-reload' in _lines(calls)
     calls = box()                                             # written once, not every check
     assert 'systemctl daemon-reload' not in _lines(calls)
@@ -1004,6 +1004,17 @@ def test_a_member_checks_as_often_as_it_counts_and_any_other_box_does_not(box, t
     assert not dropin.exists() and 'systemctl daemon-reload' in _lines(calls)
     calls = box()
     assert 'systemctl daemon-reload' not in _lines(calls)
+
+
+def test_the_drop_in_keeps_a_trigger_that_fires_after_a_reboot(box, tmp_path):
+    # An empty OnUnitActiveSec= clears every trigger, the base unit's OnBootSec too; with
+    # OnUnitActiveSec alone the timer never fires until the service has run (lab: no cluster
+    # checks on any member after their reboots).
+    box.every(20)
+    box()
+    lines = (tmp_path / 'systemd' / 'takclusterguard.timer.d' / 'cluster-member.conf').read_text().splitlines()
+    after_reset = lines[lines.index('OnUnitActiveSec=') + 1:]
+    assert any(l.split('=')[0] in ('OnActiveSec', 'OnBootSec', 'OnStartupSec', 'OnCalendar') for l in after_reset)
 
 
 def test_uninstall_and_the_broker_know_the_timer_drop_in():

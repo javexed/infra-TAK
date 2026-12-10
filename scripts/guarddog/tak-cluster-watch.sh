@@ -122,7 +122,11 @@ if ! gd_cluster_mode; then
   exit 0
 fi
 
-_timer_dropin=$(printf '[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec=%ss\nAccuracySec=1s' "$CHECK_EVERY")
+# The empty OnUnitActiveSec= resets every trigger of the timer, the base unit's OnBootSec too, and
+# OnUnitActiveSec alone never fires before the service has run: without OnActiveSec the timer
+# would not run again after a reboot. OnActiveSec counts from the timer's own start (boot, or a
+# restart of the timer), with the base unit's five minutes.
+_timer_dropin=$(printf '[Timer]\nOnUnitActiveSec=\nOnActiveSec=5min\nOnUnitActiveSec=%ss\nAccuracySec=1s' "$CHECK_EVERY")
 if [ "$(cat "$TIMER_DROPIN" 2>/dev/null)" != "$_timer_dropin" ]; then
   mkdir -p "${TIMER_DROPIN%/*}" && printf '%s\n' "$_timer_dropin" > "$TIMER_DROPIN" && systemctl daemon-reload
 fi
