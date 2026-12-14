@@ -14,6 +14,9 @@
 .count-n{font-family:'JetBrains Mono',monospace;font-size:20px;font-weight:600}
 .count-l{font-size:11px;color:var(--text-dim);text-transform:uppercase;letter-spacing:.04em;margin-top:2px}
 .url{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--text-dim)}
+.sso{font-size:13px;line-height:1.6;color:var(--text-secondary)}
+.sso ol{margin:10px 0 10px 20px}.sso li{margin:6px 0}
+.sso a{color:var(--accent)}
 </style>{% endblock %}
 {% block content %}<div class="main">
   <div class="page-header">
@@ -29,6 +32,21 @@
       <span class="url">{{ tool.url }}</span>
     </div>
     <div class="counts" id="counts"></div>
+  </div>
+
+  <div class="card sso" id="sso">
+    <div class="card-title">Single sign-on</div>
+    {{ tool.label }} has its own login. To sign in once, through Authentik, for this console and {{ tool.label }}, both are needed:
+    <ol>
+      <li>Caddy in front of {{ tool.label }}, to ask Authentik who is signing in:
+        {% if tool.site and sso.caddy %}<span class="state ok">done</span>, at <span class="url">https://{{ tool.site.name }}/</span>
+        {% elif sso.caddy %}<span class="state warn">not yet</span>: Caddy is set up, but <code>/etc/infratak/cluster-ops.json</code> gives {{ tool.label }} no site; the deployment adds one when it has a domain for it.
+        {% else %}<span class="state warn">not yet</span>: <a href="/caddy">set up Caddy</a>, with a domain.{% endif %}</li>
+      <li>Authentik:
+        {% if sso.authentik %}<span class="state ok">installed</span>
+        {% else %}<span class="state warn">not yet</span>: <a href="/authentik">install Authentik</a>.{% endif %}</li>
+    </ol>
+    With both, the deployment connects {{ tool.label }} to Authentik.
   </div>
 </div>
 <script>

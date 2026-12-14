@@ -24707,7 +24707,12 @@ def cluster_monitoring_page(tool_id):
     tool = _cluster_ops.monitoring_tool(conf, tool_id) if conf else None
     if tool is None:
         abort(404)
-    return render_template('cluster_monitoring.html', version=VERSION, tool=tool,
+    modules = detect_modules()
+    # Signing in once, through Authentik, needs both: Caddy in front of the tool (a site for it),
+    # to ask Authentik who the user is, and Authentik.
+    sso = {'caddy': bool(modules.get('caddy', {}).get('installed')),
+           'authentik': bool(modules.get('authentik', {}).get('installed'))}
+    return render_template('cluster_monitoring.html', version=VERSION, tool=tool, sso=sso,
                            icon=_CLUSTER_MONITORING_ICONS[tool['id']], about=_CLUSTER_MONITORING_ABOUT[tool['id']])
 
 
@@ -24758,19 +24763,28 @@ def cluster_ops_run(op_id):
         values = _cluster_ops.check_vars(op, data.get('vars') or {})
     except _cluster_ops.Refused as e:
         return jsonify({'success': False, 'error': str(e)}), 400
+    run_id, running, error = _cluster_op_start(op, values)
+    if running:
+        return jsonify({'success': False, 'running': running,
+                        'error': 'Another cluster operation is running; wait for it to end.'}), 409
+    if error:
+        return jsonify({'success': False, 'run': run_id, 'error': error}), 500
+    return jsonify({'success': True, 'run': run_id})
+
+
+def _cluster_op_start(op, values):
+    """Start one run of a checked operation -> (run id, the run already running, error)."""
     try:
         with _cluster_ops.start_lock():
             running = _cluster_op_running()
             if running:
-                return jsonify({'success': False, 'running': running,
-                                'error': 'Another cluster operation is running; wait for it to end.'}), 409
+                return '', running, ''
             run_id = _cluster_ops.new_run_id()
             _cluster_ops.write_request(run_id, op['id'], values)
             r = subprocess.run(_sudo_wrap(['systemctl', 'start', '--no-block', _cluster_ops.UNIT.format(run_id)]),
                                capture_output=True, text=True, timeout=30)
             if r.returncode != 0:
-                return jsonify({'success': False, 'run': run_id,
-                                'error': (r.stderr or r.stdout or 'systemctl start failed').strip()[-500:]}), 500
+                return run_id, '', (r.stderr or r.stdout or 'systemctl start failed').strip()[-500:]
             # Started with --no-block: hold the lock until systemd lists the run, so the next
             # request sees it.
             for _ in range(40):
@@ -24778,8 +24792,109 @@ def cluster_ops_run(op_id):
                     break
                 time.sleep(0.25)
     except OSError as e:
-        return jsonify({'success': False, 'error': f'Cannot write the request: {e}'}), 500
-    return jsonify({'success': True, 'run': run_id})
+        return '', '', f'Cannot write the request: {e}'
+    return run_id, '', ''
+
+
+# The cluster's web certificate (cluster-ops.json "web_cert"). On one server infra-TAK puts
+# its certificate on 8446 itself; a cluster member's console stands down, and the deployment's
+# web-cert operation copies this console's certificate for the cluster's name to every member.
+# When the members already serve one (the operation's record says install) and this console
+# now holds another - Caddy renewed it, or one was uploaded - the console starts the
+# operation: the connector is already set, so the members restart one at a time. The first
+# install restarts the whole cluster, so the deployment or the operator starts that one.
+WEB_CERT_FOLLOW_INTERVAL_S = 3600
+WEB_CERT_RETRY_S = 24 * 3600          # a run that failed is tried again a day later
+_web_cert_started = {}                # sha256 -> when this console started a run for it
+
+
+def _pem_leaf_sha256(pem):
+    """The SHA-256 of a PEM file's first certificate (the leaf), hex, or ''."""
+    m = re.search(r'-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----', pem or '', re.S)
+    if not m:
+        return ''
+    try:
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(m.group(0))).hexdigest()
+    except ValueError:
+        return ''
+
+
+def _web_cert_source(settings, name):
+    """-> (the PEM this console holds for name, why there is none)."""
+    mode = settings.get('ssl_mode') or 'self-signed'
+    if mode == 'custom':
+        path, read = _custom_cert_paths()[0], _read_own_or_priv
+    elif mode == 'fqdn':
+        path, read = f"{_caddy_acme_cert_base(name)}/{name}/{name}.crt", _read_priv
+    else:
+        return '', f"this console's certificates are {mode}: 8446 keeps TAK Server's own"
+    try:
+        pem = read(path) or ''
+    except Exception:
+        pem = ''
+    if not _pem_leaf_sha256(pem):
+        return '', f'no certificate for {name} yet'
+    return pem, ''
+
+
+def _web_cert_names(pem):
+    with tempfile.NamedTemporaryFile('w', suffix='.pem') as f:
+        f.write(pem)
+        f.flush()
+        return _extract_cert_names(f.name)
+
+
+def _web_cert_follow(log=lambda m: print(f"[web-cert] {m}", flush=True)):
+    """Start the web-cert operation if the members serve an older certificate than this
+    console holds for the cluster's name. -> what happened, for the operator ('' when this
+    console has no cluster web certificate)."""
+    conf = _cluster_ops.load()
+    wc = conf['web_cert'] if conf else None
+    if not wc:
+        return ''
+    done = _cluster_ops.web_cert_installed()
+    if not done or done['action'] != 'install':
+        return (f"The members' 8446 keeps TAK Server's own certificate until it is installed there: "
+                f"Cluster operations, {wc['operation']}, install (the whole cluster restarts once).")
+    pem, why = _web_cert_source(load_settings(), wc['name'])
+    if not pem:
+        return f'Not sent to the members: {why}.'
+    sha = _pem_leaf_sha256(pem)
+    if sha == done['sha256']:
+        return "Every member's 8446 already serves this certificate."
+    if not any(_cert_name_matches(n, wc['name']) for n in _web_cert_names(pem)):
+        return f"Not sent to the members: it does not name {wc['name']}, the name devices connect to."
+    if time.time() - _web_cert_started.get(sha, 0) < WEB_CERT_RETRY_S:
+        return 'Already sent to the members: see Cluster operations.'
+    op = _cluster_ops.operation(conf, wc['operation'])
+    run_id, running, error = _cluster_op_start(op, _cluster_ops.check_vars(op, {'web_cert_action': 'install'}))
+    if running:
+        return 'Another cluster operation is running: the members get it when that ends (checked hourly).'
+    if error:
+        log(f'could not start {wc["operation"]}: {error}')
+        return f'Could not send it to the members: {error}'
+    _web_cert_started[sha] = time.time()
+    log(f'a new certificate for {wc["name"]}: started {wc["operation"]} install, run {run_id}')
+    return f"Sent to every member's 8446: Cluster operations, run {run_id} (the members restart one at a time)."
+
+
+def _web_cert_follow_loop():
+    time.sleep(600)
+    while True:
+        try:
+            _web_cert_follow()
+        except Exception as e:
+            try:
+                print(f"[web-cert] check failed: {e}", flush=True)
+            except Exception:
+                pass
+        time.sleep(WEB_CERT_FOLLOW_INTERVAL_S)
+
+
+try:
+    threading.Thread(target=_web_cert_follow_loop, daemon=True, name='web-cert-follow').start()
+except Exception:
+    pass
 
 
 @app.route('/api/cluster-ops/runs/<run_id>')
@@ -40735,8 +40850,19 @@ def caddy_page():
         caddy_last_action=_caddy_last_action_summary(),
         caddy_includes=_caddy_includes_summary(caddyfile_content),
         service_subdomains=_service_subdomain_labels(settings),
+        cluster_web_cert=_cluster_web_cert_summary(),
         version=VERSION, deploying=caddy_deploy_status.get('running', False),
         deploy_done=caddy_deploy_status.get('complete', False))
+
+
+def _cluster_web_cert_summary():
+    """For the Caddy page of a cluster's management console: the name, the operation, and what
+    the members' 8446 serves (the operation's record). None elsewhere."""
+    conf = _cluster_ops.load()
+    wc = conf['web_cert'] if conf else None
+    if not wc:
+        return None
+    return dict(wc, installed=_cluster_ops.web_cert_installed())
 
 # Caddy deploy state
 caddy_deploy_status = {'running': False, 'complete': False, 'error': False}
@@ -41837,6 +41963,13 @@ def caddy_custom_cert():
                 msg += ' TAK Server\'s 8446 enrollment cert is updating in the background (TAK will restart).'
     except Exception:
         pass
+    # A cluster's management console: the members' 8446 too.
+    try:
+        cluster_msg = _web_cert_follow()
+    except Exception as e:
+        cluster_msg = f'Could not check the cluster members: {e}'
+    if cluster_msg:
+        msg += ' ' + cluster_msg
 
     # ops #1933: RTSPS (8322) on this box's MediaMTX follows the new certificate. MediaMTX reads
     # its certificate only at start, so a replaced certificate needs the restart this does.
@@ -49715,6 +49848,135 @@ def _caddy_save_first_copy(prev_text):
         return False
 
 
+def _caddy_tak_site_lines(host, upstream, settings):
+    """A TAK Server site: host proxied to 8446 at upstream (127.0.0.1:8446 on the TAK host; the
+    cluster's load balancers from a cluster's management console)."""
+    lines = [f"{host} {{"]
+    lines.append(f"    reverse_proxy {upstream} {{")
+    # v10.1.41 (GH #60) — WebTAK's WebSocket died with a 1006 through this vhost while
+    # it connected fine straight to :8446.  Caddy preserves the client's Host header on
+    # a plain-HTTP upstream, but with a `transport http { tls }` block it replaces it
+    # with the DIAL ADDRESS — measured on test12 2026-08-20: a plain upstream received
+    # `Host: takserver.<fqdn>`, the identical request over a TLS upstream received
+    # `Host: 127.0.0.1:8446`.
+    #
+    # TAK's Spring WebSocket handshake runs OriginHandshakeInterceptor, which compares
+    # the browser's `Origin` against the origin it derives from the REQUEST — scheme +
+    # getServerName() + getServerPort(), i.e. straight off the Host header.  So it
+    # compared `https://127.0.0.1:8446` with `https://takserver.<fqdn>` and returned a
+    # bodyless 403, which the browser surfaces as a bare 1006 close with no reason.
+    # Ordinary requests were unaffected — only the handshake consults Origin, and only
+    # a browser sends one, which is why curl could never reproduce it (a request with
+    # no Origin header is allowed through: `if (origin == null) return true`).
+    #
+    # Restoring the client's Host makes TAK derive `https://takserver.<fqdn>` (a
+    # port-less Host means the scheme default, 443 — matching what the browser puts in
+    # Origin).  Proven on test12: same request, 403 -> 101 + live CoT frames flowing.
+    # The Federation Hub block below already does this for the same reason.
+    #
+    # The two header_down rewrites are NOT the cause (A/B'd both ways, 403 either way)
+    # — but they are the same root cause seen from the response side: TAK was emitting
+    # Location headers naming 127.0.0.1:8446 because that is the Host it was handed.
+    # Kept as belt-and-braces; removing them is a separate, evidence-free change.
+    # GH #206: on a moved https_port the browser's Origin carries the port, so TAK must
+    # be handed it too — {host} drops the port, {hostport} keeps it.
+    _host_ph = '{hostport}' if _caddy_https_port(settings) != CADDY_HTTPS_PORT_DEFAULT else '{host}'
+    lines.append(f"        header_up Host {_host_ph}")
+    # GH #90: a Caddy reload no longer cuts WebTAK's socket on the spot.
+    lines += _caddy_stream_close_delay_lines("        ")
+    lines.append(f"        transport http {{")
+    lines.append(f"            tls")
+    lines.append(f"            tls_insecure_skip_verify")
+    lines.append(f"        }}")
+    lines.append(f"        header_down Location {upstream} {_pub_hostport(host, settings)}")
+    lines.append(f"        header_down Location http:// https://")
+    lines.append(f"    }}")
+    lines.append(f"}}")
+    lines.append("")
+    return lines
+
+
+def _caddy_cluster_tak_site_lines(settings):
+    """A cluster's management console (cluster-ops.json "web_cert"): a site for the name devices
+    connect to, proxied to the load balancers' 8446. Caddy obtains and renews that name's
+    certificate here, and the deployment's web-cert operation puts it on every member's 8446;
+    the load balancers send the name's ports 80 and 443 to this VM. Nothing without the entry,
+    and nothing for a name this console already serves."""
+    conf = _cluster_ops.load()
+    wc = conf['web_cert'] if conf else None
+    if not wc or wc['name'] in _get_all_service_domains(settings).values():
+        return []
+    return ["# The TAK Server cluster: every member serves this name's certificate on 8446"] + \
+        _caddy_tak_site_lines(wc['name'], wc['upstream'], settings)
+
+
+def _cluster_monitoring_secret_path(tool_id):
+    """Where Caddy reads the secret a monitoring tool's site sends it (cluster-ops.json
+    site.authentik): written by the deployment, 0400, caddy's."""
+    acct = _caddy_account()
+    return os.path.join(acct[0] if acct else '/var/lib/caddy', f'infratak-proxy-auth-{tool_id}')
+
+
+def _caddy_cluster_monitoring_site_lines(settings, ak_up='', fa_app=None):
+    """A cluster's management console (cluster-ops.json "monitoring"): a site for each monitoring
+    tool that asks for one, proxied to it, so that it has the certificate the console's other
+    sites have. Nothing for a name this console already serves.
+
+    ak_up: Authentik's upstream when Authentik is installed ('' when not). A site that asks for
+    Authentik (site.authentik), and that Authentik has an application for (fa_app, ops #1108's
+    map), then gets the sign-in check every vhost gets (ops #1081, with the application
+    compare), hands the tool X-Authentik-Username, and sends the tool's secret, from a file only
+    Caddy reads, after the check passed. Every client-sent copy of those headers is removed
+    first. Until Authentik has the application (the deployment makes it after Authentik is
+    deployed) the site stays as it was, with the tool's own login, rather than a check Authentik
+    cannot answer for that site."""
+    conf = _cluster_ops.load()
+    if not conf:
+        return []
+    taken = set(_get_all_service_domains(settings).values())
+    if conf['web_cert']:
+        taken.add(conf['web_cert']['name'])
+    lines = []
+    for tool in conf['monitoring']:
+        site = tool['site']
+        if not site or site['name'] in taken:
+            continue
+        taken.add(site['name'])
+        lines.append(f"# {tool['label']}, the cluster's monitoring")
+        lines.append(f"{site['name']} {{")
+        if site['allowed_from']:
+            lines.append(f"    @outside not remote_ip {' '.join(site['allowed_from'])}")
+            lines.append(f"    respond @outside 403")
+        sso = site.get('authentik') if ak_up else None
+        app = fa_app(site['name']) if sso and fa_app else ''
+        sso = sso if app else None
+        pad = '    '
+        if sso:
+            pad = '        '
+            lines.append(f"    route {{")
+            for h in ('X-Authentik-Username', 'X-Authentik-Groups', 'X-Authentik-Email',
+                      'X-Authentik-Name', 'X-Authentik-Uid', 'X-Authentik-Jwt', sso['secret_header']):
+                lines.append(f"        request_header -{h}")
+            lines.append(f"        reverse_proxy /outpost.goauthentik.io/* {ak_up}")
+            lines += _caddy_forward_auth_lines(ak_up, '        ', 'X-Authentik-Username', app=app)
+            lines.append(f"        request_header {sso['secret_header']} "
+                         f"{{file.{_cluster_monitoring_secret_path(tool['id'])}}}")
+        lines.append(f"{pad}reverse_proxy {site['upstream']} {{")
+        # Over TLS Caddy hands the upstream the dial address as Host; the tool's own origin
+        # checks need the name the browser used.
+        lines.append(f"{pad}    header_up Host {{host}}")
+        if site['upstream'].startswith('https://'):
+            lines.append(f"{pad}    transport http {{")
+            lines.append(f"{pad}        tls_insecure_skip_verify")
+            lines.append(f"{pad}    }}")
+        lines.append(f"{pad}}}")
+        if sso:
+            lines.append(f"    }}")
+        lines.append(f"}}")
+        lines.append("")
+    return lines
+
+
 def generate_caddyfile(settings=None):
     """Generate Caddyfile based on current settings and deployed services.
     Each service gets its own domain (customizable per-service, defaults to subdomain of base FQDN)."""
@@ -49992,49 +50254,11 @@ def generate_caddyfile(settings=None):
     if tak.get('installed'):
         tak_host = sd['takserver']
         lines.append(f"# TAK Server")
-        lines.append(f"{tak_host} {{")
-        lines.append(f"    reverse_proxy 127.0.0.1:8446 {{")
-        # v10.1.41 (GH #60) — WebTAK's WebSocket died with a 1006 through this vhost while
-        # it connected fine straight to :8446.  Caddy preserves the client's Host header on
-        # a plain-HTTP upstream, but with a `transport http { tls }` block it replaces it
-        # with the DIAL ADDRESS — measured on test12 2026-08-20: a plain upstream received
-        # `Host: takserver.<fqdn>`, the identical request over a TLS upstream received
-        # `Host: 127.0.0.1:8446`.
-        #
-        # TAK's Spring WebSocket handshake runs OriginHandshakeInterceptor, which compares
-        # the browser's `Origin` against the origin it derives from the REQUEST — scheme +
-        # getServerName() + getServerPort(), i.e. straight off the Host header.  So it
-        # compared `https://127.0.0.1:8446` with `https://takserver.<fqdn>` and returned a
-        # bodyless 403, which the browser surfaces as a bare 1006 close with no reason.
-        # Ordinary requests were unaffected — only the handshake consults Origin, and only
-        # a browser sends one, which is why curl could never reproduce it (a request with
-        # no Origin header is allowed through: `if (origin == null) return true`).
-        #
-        # Restoring the client's Host makes TAK derive `https://takserver.<fqdn>` (a
-        # port-less Host means the scheme default, 443 — matching what the browser puts in
-        # Origin).  Proven on test12: same request, 403 -> 101 + live CoT frames flowing.
-        # The Federation Hub block below already does this for the same reason.
-        #
-        # The two header_down rewrites are NOT the cause (A/B'd both ways, 403 either way)
-        # — but they are the same root cause seen from the response side: TAK was emitting
-        # Location headers naming 127.0.0.1:8446 because that is the Host it was handed.
-        # Kept as belt-and-braces; removing them is a separate, evidence-free change.
-        # GH #206: on a moved https_port the browser's Origin carries the port, so TAK must
-        # be handed it too — {host} drops the port, {hostport} keeps it.
-        _host_ph = '{hostport}' if _caddy_https_port(settings) != CADDY_HTTPS_PORT_DEFAULT else '{host}'
-        lines.append(f"        header_up Host {_host_ph}")
-        # GH #90: a Caddy reload no longer cuts WebTAK's socket on the spot.
-        lines += _caddy_stream_close_delay_lines("        ")
-        lines.append(f"        transport http {{")
-        lines.append(f"            tls")
-        lines.append(f"            tls_insecure_skip_verify")
-        lines.append(f"        }}")
-        lines.append(f"        header_down Location 127.0.0.1:8446 {_pub_hostport(tak_host, settings)}")
-        lines.append(f"        header_down Location http:// https://")
-        lines.append(f"    }}")
-        lines.append(f"}}")
-        lines.append("")
+        lines += _caddy_tak_site_lines(tak_host, '127.0.0.1:8446', settings)
         _emit_alias_redirect(_get_service_alias(settings, 'takserver'), tak_host)
+    else:
+        lines += _caddy_cluster_tak_site_lines(settings)
+    lines += _caddy_cluster_monitoring_site_lines(settings, ak_up if ak.get('installed') else '', _fa_app)
 
     ak = modules.get('authentik', {})
     if ak.get('installed'):

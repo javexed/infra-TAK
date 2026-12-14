@@ -218,6 +218,13 @@ Rotating backs up the current value and Caddyfile, writes the new Caddyfile, che
 <div style="font-size:11px;color:var(--text-dim);margin-top:12px;line-height:1.5">The block is checked with Caddy's own config parser before it is written, so an invalid value is refused here instead of taking the whole Caddyfile down. <strong style="color:var(--text-primary)">Changing the CA reissues every certificate on this box within about a minute</strong> — it is not deferred until renewal. If the new certificates are not trusted, this console sends HSTS and your browser will refuse to load it; reach it at <span style="font-family:'JetBrains Mono',monospace">https://{{ settings.server_ip }}:{{ settings.console_port or 5001 }}</span> (HSTS does not apply to a bare IP) and revert from there.</div>
 </div>
 </div>
+{% if cluster_web_cert %}
+<div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);font-size:12px;color:var(--text-dim);line-height:1.6">
+<strong style="color:var(--text-primary)">TAK Server cluster</strong> — this console's certificate for <span style="font-family:'JetBrains Mono',monospace;color:var(--cyan)">{{ cluster_web_cert.name }}</span> is the one every member serves on 8446 (enrolment, WebTAK).
+{% if cluster_web_cert.installed and cluster_web_cert.installed.action == 'install' %}The members serve the certificate installed {{ cluster_web_cert.installed.at }} (SHA-256 <span style="font-family:'JetBrains Mono',monospace">{{ cluster_web_cert.installed.sha256[:16] }}…</span>). A renewed or uploaded certificate goes to them by itself: the members restart one at a time.
+{% else %}The members serve TAK Server's own certificate. To put this one on them, run <a href="/cluster-ops" style="color:var(--cyan)">Cluster operations</a>, {{ cluster_web_cert.operation }}, install: the whole cluster restarts once. Let's Encrypt or a custom certificate only; this server's own CA stays here.{% endif %}
+{% endif %}
+</div>
 </div>
 {% if configured_urls %}
 <div class="section-title">Configured URLs</div>
