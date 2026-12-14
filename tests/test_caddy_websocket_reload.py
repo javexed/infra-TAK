@@ -144,7 +144,9 @@ def _body(name):
 
 def test_tak_and_cloudtak_vhosts_emit_the_delay():
     gen = _body('generate_caddyfile')
-    tak = gen[gen.index('lines.append(f"# TAK Server")'):gen.index('lines.append(f"# Authentik")')]
+    # The TAK Server site is one helper (the TAK host's, and a cluster's management console's).
+    assert "_caddy_tak_site_lines(tak_host, '127.0.0.1:8446', settings)" in gen
+    tak = _body('_caddy_tak_site_lines')
     assert '_caddy_stream_close_delay_lines(' in tak
     assert tak.index('_caddy_stream_close_delay_lines(') < tak.index('header_down Location')
     ct = gen[gen.index('# CloudTAK Web UI'):gen.index('# CloudTAK Tile Server')]

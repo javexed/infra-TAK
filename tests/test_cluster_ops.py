@@ -326,14 +326,17 @@ def test_api_routes_answer_404_without_the_file(name):
 def test_a_run_asks_for_the_password_before_anything_else():
     src = ast.get_source_segment(SRC, _function('cluster_ops_run'))
     order = [src.index(s) for s in ('_require_admin_password(data)', '_cluster_ops.check_vars(',
-                                    '_cluster_op_running()', '_cluster_ops.write_request(',
-                                    "_sudo_wrap(['systemctl', 'start', '--no-block'")]
+                                    '_cluster_op_start(op, values)')]
     assert order == sorted(order)
     assert "'Another cluster operation is running" in src and '409' in src
+    start = ast.get_source_segment(SRC, _function('_cluster_op_start'))
+    order = [start.index(s) for s in ('_cluster_op_running()', '_cluster_ops.write_request(',
+                                      "_sudo_wrap(['systemctl', 'start', '--no-block'")]
+    assert order == sorted(order)
 
 
 def test_the_running_check_and_the_start_are_one_step():
-    src = ast.get_source_segment(SRC, _function('cluster_ops_run'))
+    src = ast.get_source_segment(SRC, _function('_cluster_op_start'))
     lock = src.index('with _cluster_ops.start_lock():')
     assert lock < src.index('_cluster_op_running()') < src.index("_sudo_wrap(['systemctl', 'start'")
     # held until systemd lists the run it started
@@ -393,8 +396,9 @@ def test_the_listed_monitoring_tools(conf_file):
         {'id': 'nuthatch', 'label': 'a script', 'url': 'javascript:alert(1)', 'status': 'http://x/'},
     ])))
     conf = co.load(str(conf_file.path))
-    assert conf['monitoring'] == TOOLS
-    assert co.monitoring_tool(conf, 'grafana') == TOOLS[1]
+    listed = [dict(t, site=None) for t in TOOLS]
+    assert conf['monitoring'] == listed
+    assert co.monitoring_tool(conf, 'grafana') == listed[1]
     assert co.monitoring_tool(conf, 'signoz') is None
 
 

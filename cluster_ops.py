@@ -44,10 +44,46 @@ the cluster, each with its own menu entry and page (a summary, and a link to the
          "status": "http://10.0.0.6:3000/api/health"}]
 
 The id says how to read the status URL: checkd's metrics (Nuthatch's engine) or Grafana's
-health. Standard library only; app.py holds the routes.
+health.
+
+A tool may also ask this console's Caddy to serve it under a name, so that it has the
+certificate the console's other sites have:
+
+    {"id": "nuthatch", "label": "Nuthatch", "url": "https://nuthatch.example.com/",
+     "status": "http://127.0.0.1:6559/metrics",
+     "site": {"name": "nuthatch.example.com", "upstream": "http://127.0.0.1:7780",
+              "allowed_from": ["10.0.0.0/24"]}}
+
+upstream is where Caddy sends it (an https:// upstream's own certificate is not checked: the
+tool's, made by itself); allowed_from, if given, is who may open the site.
+
+A site may also ask for Authentik's sign-in check in front of the tool, for a tool that takes
+the user Authentik names when the proxy proves it is the proxy (Nuthatch's [proxy_login]):
+
+    "site": {..., "authentik": {"secret_header": "X-Nuthatch-Proxy-Auth"}}
+
+With Authentik installed and an application in it for the site (a forward-auth proxy
+provider whose external host is the site), the site then passes only who Authentik signs in, hands the tool
+X-Authentik-Username, and sends the secret in secret_header: Caddy reads it from
+<caddy's home>/infratak-proxy-auth-<id>, a file the deployment writes (0400, caddy's) with the
+value the tool also has. Without Authentik the site is as without it, and the tool its own login.
+
+And the cluster's web certificate, when the deployment has an operation that puts the
+certificate this console holds on every member's 8446:
+
+    "web_cert": {"name": "tak.example.com", "upstream": "10.0.0.20:8446", "operation": "web-cert"}
+
+name is what devices connect to (the load balancers' address); this console's Caddy serves a
+site for it, proxied to upstream, so Caddy obtains and renews its certificate here. The
+operation records what it installed in /var/lib/infratak-ops/web-cert.json, root's:
+
+    {"action": "install", "sha256": "<the certificate's, hex>", "at": "<when>"}   (or "revert")
+
+Standard library only; app.py holds the routes.
 """
 import contextlib
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -67,6 +103,14 @@ VAR_NAME = re.compile(r'[a-z][a-z0-9_]{0,31}')
 ARTIFACT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 MONITORING = ('nuthatch', 'grafana')
 HTTP_URL = re.compile(r'https?://[^\s"<>]{1,200}')
+_LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+HOST_NAME = re.compile(rf'{_LABEL}(?:\.{_LABEL})+')
+UPSTREAM = re.compile(rf'(?:[0-9]{{1,3}}(?:\.[0-9]{{1,3}}){{3}}|{_LABEL}(?:\.{_LABEL})*):[0-9]{{1,5}}')
+SITE_UPSTREAM = re.compile(rf'https?://{UPSTREAM.pattern}')
+# The header a site's Authentik check sends the tool's secret in.
+SECRET_HEADER = re.compile(r'X-[A-Za-z0-9-]{1,60}')
+SHA256_HEX = re.compile(r'[0-9a-f]{64}')
+WEB_CERT_STATE = os.path.join(STATE, 'web-cert.json')
 
 
 class Refused(Exception):
@@ -78,19 +122,24 @@ def present(path=CONF):
     return os.path.isfile(path)
 
 
-def load(path=CONF):
-    """-> the configuration, or None when there is none or it cannot be trusted.
-
-    Trusted = a regular file owned by root that only root can write, as the runner insists:
-    a list anyone else could change would offer operations the runner then refuses."""
+def _root_json(path):
+    """-> the JSON in a regular file owned by root that only root can write, or None."""
     try:
         st = os.lstat(path)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
             return None
         with open(path, encoding='utf-8') as f:
-            conf = json.load(f)
+            return json.load(f)
     except (OSError, ValueError):
         return None
+
+
+def load(path=CONF):
+    """-> the configuration, or None when there is none or it cannot be trusted.
+
+    Trusted = a regular file owned by root that only root can write, as the runner insists:
+    a list anyone else could change would offer operations the runner then refuses."""
+    conf = _root_json(path)
     if not isinstance(conf, dict) or conf.get('version') != 1:
         return None
     ops = []
@@ -111,8 +160,60 @@ def load(path=CONF):
         if (isinstance(t, dict) and t.get('id') in MONITORING
                 and HTTP_URL.fullmatch(str(t.get('url', ''))) and HTTP_URL.fullmatch(str(t.get('status', '')))):
             tools.append({'id': t['id'], 'label': str(t.get('label') or t['id']),
-                          'url': t['url'], 'status': t['status']})
-    return {'cluster': str(conf.get('cluster') or ''), 'operations': ops, 'monitoring': tools}
+                          'url': t['url'], 'status': t['status'], 'site': _site(t.get('site'))})
+    return {'cluster': str(conf.get('cluster') or ''), 'operations': ops, 'monitoring': tools,
+            'web_cert': _web_cert(conf.get('web_cert'), ops)}
+
+
+def _site(site):
+    """A monitoring tool's "site" entry, if it is whole: a host name, an http(s)://host:port
+    upstream, and the networks allowed_from lists ([] = anyone)."""
+    if not isinstance(site, dict):
+        return None
+    name, upstream = str(site.get('name', '')).lower(), str(site.get('upstream', ''))
+    allowed = site.get('allowed_from', [])
+    if (not HOST_NAME.fullmatch(name) or len(name) > 253 or not SITE_UPSTREAM.fullmatch(upstream)
+            or not isinstance(allowed, list)):
+        return None
+    try:
+        nets = [str(ipaddress.ip_network(str(a), strict=False)) for a in allowed]
+    except ValueError:
+        return None
+    out = {'name': name, 'upstream': upstream, 'allowed_from': nets}
+    if 'authentik' in site:
+        sso = site['authentik']
+        header = str(sso.get('secret_header', '')) if isinstance(sso, dict) else ''
+        if not SECRET_HEADER.fullmatch(header) or header.lower().startswith('x-authentik-'):
+            return None
+        out['authentik'] = {'secret_header': header}
+    return out
+
+
+def _web_cert(wc, ops):
+    """The "web_cert" entry, if it is whole: a host name, an upstream, a listed operation that
+    takes web_cert_action install."""
+    if not isinstance(wc, dict):
+        return None
+    name, upstream = str(wc.get('name', '')).lower(), str(wc.get('upstream', ''))
+    op = next((o for o in ops if o['id'] == wc.get('operation')), None)
+    action = (op or {}).get('vars', {}).get('web_cert_action', {})
+    if (not HOST_NAME.fullmatch(name) or len(name) > 253 or not UPSTREAM.fullmatch(upstream)
+            or action.get('type') != 'enum' or 'install' not in action.get('values', [])):
+        return None
+    return {'name': name, 'upstream': upstream, 'operation': op['id']}
+
+
+def web_cert_installed(path=WEB_CERT_STATE):
+    """-> what the web-cert operation last did on the members, {"action", "sha256", "at"}, or
+    None. Root's only: the operation writes it, and the console starts runs on its word."""
+    rec = _root_json(path)
+    if not isinstance(rec, dict) or rec.get('action') not in ('install', 'revert'):
+        return None
+    sha = str(rec.get('sha256', ''))
+    if rec['action'] == 'install' and not SHA256_HEX.fullmatch(sha):
+        return None
+    return {'action': rec['action'], 'sha256': sha if rec['action'] == 'install' else '',
+            'at': str(rec.get('at', ''))}
 
 
 def monitoring_tool(conf, tool_id):
