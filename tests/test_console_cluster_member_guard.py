@@ -32,7 +32,9 @@ Proofs, against the shipped text of app.py (cut out by name, run against fakes):
   4. off a cluster, every listed route passes through untouched;
   5. every listed path is a real route;
   6. the CoreConfig Step-8 heal and the LDAP credential resync return before doing anything
-     on a member.
+     on a member;
+  7. so does the 8446 certificate install (which restarts TAK Server), and a deploy on a
+     member does not then wait for a certificate to put on 8446.
 """
 
 import ast
@@ -153,7 +155,8 @@ REFUSED = ['/api/takserver/rotate-intca', '/api/takserver/rotate-rootca',
            '/api/takserver/update', '/api/takserver/control', '/api/takserver/uninstall',
            '/api/deploy/takserver', '/api/takserver/two-server/deploy-server-one',
            '/api/takserver/plugins/install-jar', '/api/console/stack-backup/nightly/restore',
-           '/api/console/uninstall-all', '/api/takserver/58-migrate']
+           '/api/console/uninstall-all', '/api/takserver/58-migrate',
+           '/api/caddy/deploy', '/api/caddy/custom-cert', '/api/caddy/ssl-mode']
 
 
 def _hook(ns, method, path, signed_in=True):
@@ -252,3 +255,20 @@ def test_self_repairs_return_first_on_a_member(name, returns):
     assert ast.unparse(first.test) == '_tak_cluster_member()'
     assert isinstance(first.body[0], ast.Return)
     assert ast.unparse(first.body[0].value) == returns
+
+
+# --- 7. 8446 is the cluster's ----------------------------------------------------------------
+
+def test_the_8446_install_returns_first_on_a_member():
+    body = [n for n in _segment('install_le_cert_on_8446').body
+            if not (isinstance(n, ast.Expr) and isinstance(getattr(n, 'value', None), ast.Constant))]
+    first = body[0]
+    assert isinstance(first, ast.If)
+    assert ast.unparse(first.test) == '_tak_cluster_member()'
+    assert isinstance(first.body[-1], ast.Return)
+    assert ast.unparse(first.body[-1].value) == 'False'
+
+
+def test_a_deploy_on_a_member_does_not_wait_for_a_certificate():
+    src = ast.get_source_segment(SRC, _segment('_install_le_cert_on_8446_at_deploy'))
+    assert re.search(r"if not ok and .* and not _tak_cluster_member\(\):\n\s+log_step", src)
