@@ -102,6 +102,7 @@ from modules import takserver_tested as _tst
 from modules import takserver_sso as _sso
 from modules import logtimes as _logtimes     # ops #1679: times on every module log panel
 from modules import logstatus as _logstatus   # ops #1679 part 2: live status rows above the panes
+import cluster_ops as _cluster_ops             # Cluster operations (the deployment's runner)
 
 # v10.2.23 (ops #109): a client that reset TCP before its TLS handshake killed the
 # whole gunicorn worker (gthread wraps TLS on its event loop with nothing catching),
@@ -2320,12 +2321,25 @@ def refuse_single_host_changes_on_a_cluster_member():
         return None
     if not _tak_cluster_refused_path(request.path) or not _tak_cluster_member():
         return None
+    where = _tak_cluster_management_url()
     return jsonify({
         'error': ('This host is a member of a TAK Server cluster (CoreConfig <cluster enabled="true">). '
                   'This action changes this host alone and would break the cluster, so the console '
-                  'does not do it here. Make the change on every member with the cluster\'s own tooling.'),
+                  'does not do it here. Make the change on every member with the cluster\'s own tooling.'
+                  + (f' Use Cluster operations on the management VM: {where}/cluster-ops' if where else '')),
         'cluster_member': True,
     }), 409
+
+
+def _tak_cluster_management_url():
+    """The console on the cluster's management VM (Cluster operations), when the deployment
+    names it in /etc/takguard/cluster.json ("management_url": "https://host[:port]"); else ''."""
+    try:
+        url = str(json.loads(_read_priv('/etc/takguard/cluster.json') or '{}').get('management_url') or '')
+    except Exception:
+        return ''
+    url = url.rstrip('/')
+    return url if re.fullmatch(r'https://[A-Za-z0-9.-]+(:[0-9]{1,5})?', url) else ''
 
 
 @app.after_request
@@ -7287,6 +7301,12 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
     ra = modules.get('remote_assist', {})
     if ra.get('installed'):
         parts.append(link('/remote-assist', f'<img src="{REMOTE_ASSIST_LOGO_URL}" alt="EUD Remote Assist" class="nav-icon" style="height:22px;width:auto;max-width:140px;object-fit:contain;display:block">', 'EUD Remote Assist'))
+    if _cluster_ops.present():
+        parts.append(link('/cluster-ops', '<span class="nav-icon material-symbols-outlined">hub</span>Cluster operations'))
+        for tool in (_cluster_ops.load() or {}).get('monitoring', []):
+            parts.append(link(f'/cluster-monitoring/{tool["id"]}',
+                              f'<span class="nav-icon material-symbols-outlined">{_CLUSTER_MONITORING_ICONS[tool["id"]]}</span>'
+                              f'{html.escape(tool["label"])}'))
     parts.append(link('/connectivity', '<span class="nav-icon material-symbols-outlined">router</span>Connectivity'))
     parts.append(link('/marketplace', '<span class="nav-icon material-symbols-outlined">shopping_cart</span>Marketplace'))
     parts.append(link('/customization', '<span class="nav-icon material-symbols-outlined">tune</span>Customization'))
@@ -23906,6 +23926,182 @@ def takserver_js():
     resp.headers['Pragma'] = 'no-cache'
     resp.headers['Expires'] = '0'
     return resp
+
+# --------------------------------------------------------------------------
+# Cluster operations
+# --------------------------------------------------------------------------
+# On the management VM of a native TAK Server cluster the deployment installs a runner,
+# infratak-cluster-op@<run>.service, and lists what it may run in /etc/infratak/cluster-ops.json
+# (root-owned; cluster_ops.py). This page offers those operations, starts one through the
+# broker (systemctl start) and shows its journal. The cluster logic is the deployment's; the
+# console holds no SSH key and passes only values that match the declared types. Without the
+# file: no menu entry, and these routes answer 404.
+
+def _cluster_ops_conf_or_404():
+    conf = _cluster_ops.load()
+    if conf is None:
+        return None, (jsonify({'error': 'No cluster operations on this host.'}), 404)
+    return conf, None
+
+
+def _cluster_op_running():
+    """-> the run id of the operation running now, or ''."""
+    r = subprocess.run(['systemctl', 'list-units', '--plain', '--no-legend', '--all',
+                        '--state=active,activating,deactivating', _cluster_ops.UNIT_GLOB],
+                       capture_output=True, text=True, timeout=15)
+    m = re.search(r'infratak-cluster-op@([0-9a-f]{16})\.service', r.stdout or '')
+    return m.group(1) if m else ''
+
+
+def _cluster_op_status(run_id, started=None, lines=3000):
+    """-> {"state": running|ok|failed, "result", "log"} of one run."""
+    unit = _cluster_ops.UNIT.format(run_id)
+    active = subprocess.run(['systemctl', 'show', '-p', 'ActiveState', '--value', unit],
+                            capture_output=True, text=True, timeout=15).stdout.strip()
+    j = subprocess.run(_sudo_wrap(['journalctl', '-u', unit, '--no-pager', '-o', 'short-iso',
+                                   '-n', str(lines)]),
+                       capture_output=True, text=True, timeout=30)
+    log = j.stdout if j.returncode == 0 else ''
+    state, line = _cluster_ops.result(log)
+    if state is None:
+        # No result line: running, just started, or stopped from outside (a timeout, a kill).
+        just_started = started is not None and time.time() - started < 30
+        if active in ('active', 'activating', 'deactivating') or just_started:
+            state = 'running'
+        else:
+            state, line = 'failed', 'the run ended without a result: see the log'
+    return {'state': state, 'result': line, 'log': log}
+
+
+# The cluster's monitoring tools (cluster-ops.json "monitoring"): icons the bundled font has.
+_CLUSTER_MONITORING_ICONS = {'nuthatch': 'fact_check', 'grafana': 'visibility'}
+_CLUSTER_MONITORING_ABOUT = {
+    'nuthatch': 'Is every VM and service of the cluster up: the TAK members, the database cluster, '
+                'the load balancers and the cluster\'s own VMs, checked every minute from this host.',
+    'grafana': 'Observability: every cluster VM\'s metrics and logs, and TAK\'s and PostgreSQL\'s, '
+               'kept for weeks, with dashboards, through OpenTelemetry.',
+}
+
+
+@app.route('/cluster-monitoring/<tool_id>')
+@login_required
+def cluster_monitoring_page(tool_id):
+    from flask import abort
+    conf = _cluster_ops.load()
+    tool = _cluster_ops.monitoring_tool(conf, tool_id) if conf else None
+    if tool is None:
+        abort(404)
+    return render_template('cluster_monitoring.html', version=VERSION, tool=tool,
+                           icon=_CLUSTER_MONITORING_ICONS[tool['id']], about=_CLUSTER_MONITORING_ABOUT[tool['id']])
+
+
+@app.route('/api/cluster-monitoring/<tool_id>')
+@login_required
+def cluster_monitoring_status(tool_id):
+    conf, err = _cluster_ops_conf_or_404()
+    if err:
+        return err
+    tool = _cluster_ops.monitoring_tool(conf, tool_id)
+    if tool is None:
+        return jsonify({'error': 'No such monitoring tool on this host.'}), 404
+    return jsonify(_cluster_ops.monitoring_status(tool))
+
+
+@app.route('/cluster-ops')
+@login_required
+def cluster_ops_page():
+    from flask import abort
+    conf = _cluster_ops.load()
+    if conf is None:
+        abort(404)
+    return render_template('cluster_ops.html', version=VERSION, cluster=conf['cluster'])
+
+
+@app.route('/api/cluster-ops')
+@login_required
+def cluster_ops_list():
+    conf, err = _cluster_ops_conf_or_404()
+    if err:
+        return err
+    return jsonify({'cluster': conf['cluster'], 'operations': conf['operations'],
+                    'running': _cluster_op_running(), 'runs': _cluster_ops.runs()})
+
+
+@app.route('/api/cluster-ops/<op_id>/run', methods=['POST'])
+@login_required
+def cluster_ops_run(op_id):
+    conf, err = _cluster_ops_conf_or_404()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    denied = _require_admin_password(data)
+    if denied:
+        return denied
+    try:
+        op = _cluster_ops.operation(conf, op_id)
+        values = _cluster_ops.check_vars(op, data.get('vars') or {})
+    except _cluster_ops.Refused as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    try:
+        with _cluster_ops.start_lock():
+            running = _cluster_op_running()
+            if running:
+                return jsonify({'success': False, 'running': running,
+                                'error': 'Another cluster operation is running; wait for it to end.'}), 409
+            run_id = _cluster_ops.new_run_id()
+            _cluster_ops.write_request(run_id, op['id'], values)
+            r = subprocess.run(_sudo_wrap(['systemctl', 'start', '--no-block', _cluster_ops.UNIT.format(run_id)]),
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                return jsonify({'success': False, 'run': run_id,
+                                'error': (r.stderr or r.stdout or 'systemctl start failed').strip()[-500:]}), 500
+            # Started with --no-block: hold the lock until systemd lists the run, so the next
+            # request sees it.
+            for _ in range(40):
+                if _cluster_op_running():
+                    break
+                time.sleep(0.25)
+    except OSError as e:
+        return jsonify({'success': False, 'error': f'Cannot write the request: {e}'}), 500
+    return jsonify({'success': True, 'run': run_id})
+
+
+@app.route('/api/cluster-ops/runs/<run_id>')
+@login_required
+def cluster_ops_run_status(run_id):
+    conf, err = _cluster_ops_conf_or_404()
+    if err:
+        return err
+    req = _cluster_ops.read_request(run_id)
+    if req is None:
+        return jsonify({'error': 'No such run.'}), 404
+    status = _cluster_op_status(run_id, _cluster_ops.started(run_id))
+    try:
+        op = _cluster_ops.operation(conf, req.get('op'))
+        path = _cluster_ops.artifact_path(op, req.get('vars') or {}, run_id)
+    except _cluster_ops.Refused:
+        path = None
+    status.update(run=run_id, op=req.get('op'), vars=req.get('vars') or {},
+                  artifact=bool(path and os.path.isfile(path)))
+    return jsonify(status)
+
+
+@app.route('/api/cluster-ops/runs/<run_id>/artifact')
+@login_required
+def cluster_ops_artifact(run_id):
+    conf, err = _cluster_ops_conf_or_404()
+    if err:
+        return err
+    req = _cluster_ops.read_request(run_id) or {}
+    try:
+        op = _cluster_ops.operation(conf, req.get('op'))
+    except _cluster_ops.Refused:
+        return jsonify({'error': 'No such run.'}), 404
+    path = _cluster_ops.artifact_path(op, req.get('vars') or {}, run_id)
+    if not path or not os.path.isfile(path):
+        return jsonify({'error': 'This run made no file.'}), 404
+    return send_from_directory(os.path.dirname(path), os.path.basename(path), as_attachment=True)
+
 
 @app.route('/firewall')
 @login_required

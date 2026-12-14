@@ -1,0 +1,221 @@
+{% extends 'base.html' %}
+{% block title %}Cluster operations — infra-TAK{% endblock %}
+{% block page_css %}<style>
+.main{flex:1;min-width:0;overflow-y:auto;padding:32px}
+.page-header{margin-bottom:24px}.page-header h1{font-size:22px;font-weight:700;display:flex;align-items:center;gap:10px}.page-header p{color:var(--text-secondary);font-size:13px;margin-top:6px;line-height:1.6}
+.card{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:20px 24px;margin-bottom:16px}
+.card-title{font-size:13px;font-weight:600;color:var(--text-dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:14px}
+.op{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px;padding:14px 0;border-top:1px solid var(--border)}
+.op:first-of-type{border-top:none;padding-top:0}
+.op-text{flex:1 1 320px;min-width:0}
+.op-label{font-size:14px;font-weight:600;color:var(--text-primary)}
+.op-confirm{font-size:12px;color:var(--text-dim);margin-top:4px;line-height:1.5}
+.op-vars{display:flex;flex-wrap:wrap;gap:10px}
+.form-label{display:block;font-size:11px;font-weight:600;color:var(--text-secondary);margin-bottom:4px}
+.form-input{background:#0a0e1a;border:1px solid var(--border);border-radius:8px;padding:8px 12px;color:var(--text-primary);font-family:'JetBrains Mono',monospace;font-size:13px;min-width:120px}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:9px 18px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;border:none;font-family:'JetBrains Mono',monospace}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn-primary{background:var(--accent);color:#fff}.btn-ghost{background:rgba(255,255,255,.05);color:var(--text-secondary);border:1px solid var(--border)}
+.btn-danger{background:var(--red);color:#fff}
+.runs{width:100%;border-collapse:collapse;font-size:12px}
+.runs th{text-align:left;color:var(--text-dim);font-weight:600;font-size:10px;text-transform:uppercase;letter-spacing:.04em;padding:6px 8px;border-bottom:1px solid var(--border)}
+.runs td{padding:7px 8px;border-bottom:1px solid var(--border);color:var(--text-secondary);vertical-align:top}
+.runs tr.sel td{background:rgba(6,182,212,.06)}
+.runs a{color:var(--cyan);cursor:pointer;text-decoration:none}
+.state{font-weight:600}.state.ok{color:var(--green)}.state.failed{color:var(--red)}.state.running{color:var(--yellow)}
+.log-box{background:#070a12;border:1px solid var(--border);border-radius:8px;padding:14px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);max-height:520px;overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.run-head{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-bottom:10px;font-size:13px}
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;display:none;align-items:center;justify-content:center}
+.modal-overlay.open{display:flex}
+.modal{background:var(--bg-card);border:1px solid var(--border);border-radius:14px;padding:26px;width:460px;max-width:92vw}
+.modal h3{font-size:16px;margin-bottom:8px}
+.modal p{font-size:13px;color:var(--text-secondary);margin-bottom:14px;line-height:1.55}
+.modal-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:16px}
+.msg{margin-top:10px;font-size:12px;color:var(--red)}
+</style>{% endblock %}
+{% block content %}<div class="main">
+  <div class="page-header">
+    <h1><span class="material-symbols-outlined">hub</span>Cluster operations{% if cluster %} <span style="font-size:13px;font-weight:400;color:var(--text-dim)">{{ cluster }}</span>{% endif %}</h1>
+    <p>Changes made on the whole TAK Server cluster at once, in the order the cluster needs. The operations are the deployment's
+      (listed in <code>/etc/infratak/cluster-ops.json</code>); each runs on this host as <code>infratak-cluster-op@&lt;run&gt;</code>,
+      one at a time, and its log stays in the journal.</p>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Operations</div>
+    <div id="ops">Loading…</div>
+  </div>
+
+  <div class="card" id="run-card" style="display:none">
+    <div class="card-title">Run</div>
+    <div class="run-head"><span id="run-title"></span><span id="run-state" class="state"></span><a id="run-artifact" class="btn btn-ghost" style="display:none">Download</a></div>
+    <div id="run-result" style="font-size:12px;margin-bottom:10px;color:var(--text-secondary)"></div>
+    <div class="log-box" id="run-log"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Recent runs</div>
+    <div class="table-wrap"><table class="runs"><thead><tr><th>Started</th><th>Operation</th><th>Values</th><th>Run</th></tr></thead><tbody id="runs"></tbody></table></div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="confirm-modal"><div class="modal">
+  <h3 id="confirm-title"></h3>
+  <p id="confirm-text"></p>
+  <p id="confirm-vars" style="font-family:'JetBrains Mono',monospace;font-size:12px"></p>
+  <label class="form-label" for="confirm-password">Admin password</label>
+  <input class="form-input" id="confirm-password" type="password" autocomplete="current-password" style="width:100%">
+  <div class="msg" id="confirm-msg"></div>
+  <div class="modal-actions"><button class="btn btn-ghost" onclick="closeConfirm()">Cancel</button><button class="btn btn-danger" id="confirm-go" onclick="startRun()">Run</button></div>
+</div></div>
+
+<script>
+var OPS = {}, RUNNING = '', PENDING = null, SHOWN = '', TIMER = null;
+
+function el(tag, attrs, text) {
+  var e = document.createElement(tag);
+  for (var k in (attrs || {})) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function getJSON(url) {
+  return fetch(url, {credentials: 'same-origin'}).then(function (r) { return r.json(); });
+}
+function fmtVars(v) {
+  return Object.keys(v || {}).map(function (k) { return k + '=' + v[k]; }).join(' ');
+}
+
+function field(op, name, spec) {
+  var box = el('div'), id = 'v-' + op.id + '-' + name, input;
+  box.appendChild(el('label', {'class': 'form-label', 'for': id}, name));
+  if (spec.type === 'enum') {
+    input = el('select', {'class': 'form-input', id: id});
+    (spec.values || []).forEach(function (v) { input.appendChild(el('option', {value: v}, v)); });
+  } else if (spec.type === 'int') {
+    input = el('input', {'class': 'form-input', id: id, type: 'number', step: '1'});
+    if (spec.min !== undefined) input.min = spec.min;
+    if (spec.max !== undefined) input.max = spec.max;
+  } else {
+    input = el('input', {'class': 'form-input', id: id, type: 'text', maxlength: spec.max_length || 64});
+    if (spec.pattern) input.title = spec.pattern;
+  }
+  box.appendChild(input);
+  return box;
+}
+
+function drawOps() {
+  var box = document.getElementById('ops');
+  box.textContent = '';
+  Object.keys(OPS).forEach(function (id) {
+    var op = OPS[id], row = el('div', {'class': 'op'}), text = el('div', {'class': 'op-text'});
+    text.appendChild(el('div', {'class': 'op-label'}, op.label));
+    if (op.confirm) text.appendChild(el('div', {'class': 'op-confirm'}, op.confirm));
+    row.appendChild(text);
+    var vars = el('div', {'class': 'op-vars'});
+    Object.keys(op.vars || {}).forEach(function (n) { vars.appendChild(field(op, n, op.vars[n])); });
+    row.appendChild(vars);
+    var b = el('button', {'class': 'btn btn-primary'}, 'Run…');
+    b.disabled = !!RUNNING;
+    if (RUNNING) b.title = 'Another operation is running';
+    b.onclick = function () { openConfirm(op); };
+    row.appendChild(b);
+    box.appendChild(row);
+  });
+  if (!Object.keys(OPS).length) box.textContent = 'The deployment lists no operations.';
+}
+
+function drawRuns(runs) {
+  var tb = document.getElementById('runs');
+  tb.textContent = '';
+  runs.forEach(function (r) {
+    var tr = el('tr', r.id === SHOWN ? {'class': 'sel'} : {});
+    tr.appendChild(el('td', {}, new Date(r.started * 1000).toLocaleString()));
+    tr.appendChild(el('td', {}, (OPS[r.op] || {}).label || r.op));
+    tr.appendChild(el('td', {}, fmtVars(r.vars)));
+    var td = el('td'), a = el('a', {}, r.id + (r.id === RUNNING ? ' (running)' : ''));
+    a.onclick = function () { showRun(r.id); };
+    td.appendChild(a);
+    tr.appendChild(td);
+    tb.appendChild(tr);
+  });
+  if (!runs.length) { var tr = el('tr'); tr.appendChild(el('td', {colspan: 4}, 'None yet.')); tb.appendChild(tr); }
+}
+
+function load() {
+  return getJSON('/api/cluster-ops').then(function (d) {
+    if (d.error) { document.getElementById('ops').textContent = d.error; return; }
+    OPS = {};
+    d.operations.forEach(function (o) { OPS[o.id] = o; });
+    RUNNING = d.running || '';
+    drawOps();
+    drawRuns(d.runs || []);
+    if (!SHOWN && RUNNING) showRun(RUNNING);
+  });
+}
+
+function openConfirm(op) {
+  var vars = {};
+  Object.keys(op.vars || {}).forEach(function (n) {
+    var v = document.getElementById('v-' + op.id + '-' + n).value;
+    vars[n] = op.vars[n].type === 'int' && v !== '' ? Number(v) : v;
+  });
+  PENDING = {op: op, vars: vars};
+  document.getElementById('confirm-title').textContent = op.label;
+  document.getElementById('confirm-text').textContent = op.confirm || 'Runs on the whole cluster.';
+  document.getElementById('confirm-vars').textContent = fmtVars(vars);
+  document.getElementById('confirm-password').value = '';
+  document.getElementById('confirm-msg').textContent = '';
+  document.getElementById('confirm-go').disabled = false;
+  document.getElementById('confirm-modal').classList.add('open');
+  document.getElementById('confirm-password').focus();
+}
+function closeConfirm() { document.getElementById('confirm-modal').classList.remove('open'); PENDING = null; }
+
+function startRun() {
+  if (!PENDING) return;
+  var msg = document.getElementById('confirm-msg'), go = document.getElementById('confirm-go');
+  go.disabled = true;
+  msg.textContent = '';
+  fetch('/api/cluster-ops/' + encodeURIComponent(PENDING.op.id) + '/run', {
+    method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({vars: PENDING.vars, password: document.getElementById('confirm-password').value})
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d.success) { msg.textContent = d.error || 'Refused'; go.disabled = false; return; }
+    closeConfirm();
+    RUNNING = d.run;
+    showRun(d.run);
+    load();
+  }).catch(function (e) { msg.textContent = e.message || 'Request failed'; go.disabled = false; });
+}
+
+function showRun(id) {
+  SHOWN = id;
+  if (TIMER) { clearTimeout(TIMER); TIMER = null; }
+  document.getElementById('run-card').style.display = '';
+  poll();
+}
+
+function poll() {
+  var id = SHOWN;
+  getJSON('/api/cluster-ops/runs/' + id).then(function (d) {
+    if (id !== SHOWN) return;
+    var logEl = document.getElementById('run-log');
+    var atEnd = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
+    document.getElementById('run-title').textContent = ((OPS[d.op] || {}).label || d.op || id) + ' ' + fmtVars(d.vars) + ' (' + id + ')';
+    var st = document.getElementById('run-state');
+    st.textContent = d.error ? d.error : d.state;
+    st.className = 'state ' + (d.state || 'failed');
+    document.getElementById('run-result').textContent = d.result || '';
+    logEl.textContent = d.log || '';
+    if (atEnd) logEl.scrollTop = logEl.scrollHeight;
+    var a = document.getElementById('run-artifact');
+    a.style.display = d.artifact ? '' : 'none';
+    a.href = '/api/cluster-ops/runs/' + id + '/artifact';
+    if (d.state === 'running') { TIMER = setTimeout(poll, 5000); }
+    else if (RUNNING === id) { RUNNING = ''; load(); }
+  });
+}
+
+load();
+</script>
+{% endblock %}
