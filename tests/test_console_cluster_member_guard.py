@@ -26,8 +26,9 @@ Proofs, against the shipped text of app.py (cut out by name, run against fakes):
   1. a single server, two server, container install, Kubernetes cluster or unreadable
      CoreConfig is not a member; a native cluster is, whichever CoreConfig copy says so;
   2. the answer is cached, so a burst of requests reads CoreConfig once;
-  3. on a member, a signed-in POST/DELETE to a listed route gets 409; GETs, unlisted
-     routes and requests that are not signed in pass through untouched;
+  3. on a member, a signed-in POST/DELETE to a listed route gets 409, naming the cluster's
+     management VM when the deployment gives its https address; GETs, unlisted routes and
+     requests that are not signed in pass through untouched;
   4. off a cluster, every listed route passes through untouched;
   5. every listed path is a real route;
   6. the CoreConfig Step-8 heal and the LDAP credential resync return before doing anything
@@ -35,6 +36,7 @@ Proofs, against the shipped text of app.py (cut out by name, run against fakes):
 """
 
 import ast
+import json
 import pathlib
 import re
 import types
@@ -98,7 +100,7 @@ def _load(files=None, container=False):
 
     clock = _Clock()
     ns = {
-        're': re, 'time': clock, 'reads': reads, 'files': files,
+        're': re, 'json': json, 'time': clock, 'reads': reads, 'files': files,
         '_read_priv': _read_priv,
         '_tak_is_container': lambda: container,
         'request': _Request(), 'session': {},
@@ -107,7 +109,7 @@ def _load(files=None, container=False):
     }
     for name in ('_TAK_CLUSTER_CORECONFIGS', '_TAK_CLUSTER_TAG', '_tak_cluster_cache',
                  '_tak_cluster_member', '_TAK_CLUSTER_REFUSED', '_tak_cluster_refused_path',
-                 'refuse_single_host_changes_on_a_cluster_member'):
+                 'refuse_single_host_changes_on_a_cluster_member', '_tak_cluster_management_url'):
         exec(compile(ast.Module(body=[_segment(name)], type_ignores=[]), str(APP), 'exec'), ns)
     ns['clock'] = clock
     return ns
@@ -190,6 +192,27 @@ def test_member_lets_the_rest_through(method, path, signed_in):
 def test_off_a_cluster_nothing_changes(cc, path):
     ns = _load({'/opt/tak/CoreConfig.xml': cc})
     assert _hook(ns, 'POST', path) is None
+
+
+@pytest.mark.parametrize('cluster_json, sentence', [
+    ('{"management_url": "https://mgmt.example.org:5001/"}',
+     ' Use Cluster operations on the management VM: https://mgmt.example.org:5001/cluster-ops'),
+    ('{"management_url": "https://10.0.0.5"}',
+     ' Use Cluster operations on the management VM: https://10.0.0.5/cluster-ops'),
+    ('{"management_url": "http://mgmt:5001"}', ''),            # https only
+    ('{"management_url": "https://x\\"><script>"}', ''),       # a host and a port, nothing else
+    ('{"management_url": "javascript:alert(1)"}', ''),
+    ('{}', ''),
+    ('not json', ''),
+    (None, ''),                                                # no cluster.json
+])
+def test_the_refusal_names_the_management_vm(cluster_json, sentence):
+    files = {'/opt/tak/CoreConfig.xml': CLUSTER}
+    if cluster_json is not None:
+        files['/etc/takguard/cluster.json'] = cluster_json
+    body, status = _hook(_load(files), 'POST', '/api/takserver/update')
+    assert status == 409
+    assert body['error'].endswith("with the cluster's own tooling." + sentence)
 
 
 def test_hook_is_registered_before_request():
