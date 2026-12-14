@@ -80,6 +80,7 @@ def _heal(files, settings, keystore_fp=None, caddy_has_cert=True, install_result
 
     ns = {'os': fake_os, 'subprocess': types.SimpleNamespace(run=run), 'shlex': __import__('shlex'),
           'load_settings': lambda: dict(settings),
+          '_caddy_local_ca': lambda s: False,
           '_get_service_domain': lambda s, svc: f"takserver.{s['fqdn']}" if s.get('fqdn') else '',
           '_caddy_acme_cert_base': lambda h: '/var/lib/caddy/certs',
           '_custom_cert_paths': lambda: ('/custom.crt', '/custom.key'),
@@ -222,10 +223,11 @@ def test_retry_survives_a_heal_error():
     assert any('keytool hiccup' in m for m in out)
 
 
-def _at_deploy(install_ok, ssl_mode):
+def _at_deploy(install_ok, ssl_mode, member=False):
     handed = []
     ns = {'install_le_cert_on_8446': lambda h, log, wait_for_cert=True: install_ok,
           'load_settings': lambda: {'ssl_mode': ssl_mode},
+          '_tak_cluster_member': lambda: member,
           '_le8446_install_when_issued': lambda log: handed.append(1)}
     exec(compile(_fn('_install_le_cert_on_8446_at_deploy'), 'app.py', 'exec'), ns)
     logs = []
@@ -242,6 +244,7 @@ def test_deploy_hands_off_when_the_cert_is_late():
 def test_deploy_does_not_hand_off_when_installed_or_custom():
     assert _at_deploy(True, 'letsencrypt')[1] == []
     assert _at_deploy(False, 'custom')[1] == []     # custom: nothing to wait for — upload a cert
+    assert _at_deploy(False, 'letsencrypt', member=True)[1] == []   # a cluster's 8446 is the cluster's
 
 
 def test_both_deploy_paths_use_the_handoff():
