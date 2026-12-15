@@ -362,6 +362,44 @@ def nuthatch_health(tool, timeout=6):
     return {'available': True, 'error': '', 'hosts': out_hosts, 'services': out_services}
 
 
+# The diagram the deployment puts on a shared Nuthatch dashboard (its monitoring role).
+DIAGRAM_TITLE = 'TAK cluster'
+DIAGRAM_MAX = 4 << 20
+
+
+def nuthatch_diagram(tool, title=DIAGRAM_TITLE, timeout=8):
+    """-> {'available', 'error', 'svg'}: the diagram on Nuthatch's dashboard called title, drawn
+    in the states of what it shows, from Nuthatch's /api/v1/diagram with the console's read-only
+    token. Each shape links to its page on Nuthatch's site (the tool's url). Nuthatch made the SVG
+    safe to show; the page still shows it only in a sandboxed frame. available is False when the
+    deployment gave the console no token, or Nuthatch has no such diagram: none of that title
+    (404), or a Nuthatch before 0.4.0, whose read-only tokens may not ask for one (403)."""
+    none = {'available': False, 'error': '', 'svg': ''}
+    api = (tool or {}).get('api')
+    if not api:
+        return none
+    token = _read_token(api['token_file'])
+    if token is None:
+        return dict(none, available=True, error=f'no usable token in {api["token_file"]}')
+    query = urllib.parse.urlencode({'title': title, 'format': 'svg', 'base': tool['url'].rstrip('/')})
+    req = urllib.request.Request(f'{api["url"]}/api/v1/diagram?{query}',
+                                 headers={'Authorization': f'Bearer {token}'})
+    try:
+        with _nh_open(api, req, timeout) as r:
+            kind = str(r.headers.get('Content-Type', '')).split(';')[0].strip()
+            body = r.read(DIAGRAM_MAX + 1)
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 404):
+            return none
+        return dict(none, available=True, error=_nh_refused(e))
+    except Exception as e:  # unreachable, refused, timed out
+        return dict(none, available=True, error=f'Nuthatch did not answer: {_text(_nh_error(e), 200)}')
+    svg = body.decode('utf-8', 'replace').lstrip()
+    if kind != 'image/svg+xml' or len(body) > DIAGRAM_MAX or not svg.startswith('<svg'):
+        return dict(none, available=True, error='not a diagram from Nuthatch')
+    return {'available': True, 'error': '', 'svg': svg}
+
+
 _cache = {}
 _cache_lock = threading.Lock()
 
