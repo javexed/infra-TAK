@@ -7309,9 +7309,16 @@ def render_sidebar(modules, active_path, takwerx_logo_url=None):
     if _cluster_ops.present():
         parts.append(link('/cluster-ops', '<span class="nav-icon material-symbols-outlined">hub</span>Cluster operations'))
         for tool in (_cluster_ops.load() or {}).get('monitoring', []):
+            # With the console's Nuthatch token, Nuthatch's entry carries how many hosts and
+            # services have problems no one has taken in hand, as its page shows them.
+            badge = ('<span id="nh-nav-badge" style="display:none;margin-left:auto;min-width:18px;padding:1px 6px;'
+                     'border-radius:9px;font-size:11px;font-weight:700;color:#fff;text-align:center"></span>'
+                     if tool['id'] == 'nuthatch' and tool.get('api') else '')
             parts.append(link(f'/cluster-monitoring/{tool["id"]}',
                               f'<span class="nav-icon material-symbols-outlined">{_CLUSTER_MONITORING_ICONS[tool["id"]]}</span>'
-                              f'{html.escape(tool["label"])}'))
+                              f'{html.escape(tool["label"])}{badge}'))
+            if badge:
+                parts.append(_NUTHATCH_NAV_BADGE_JS)
     parts.append(link('/connectivity', '<span class="nav-icon material-symbols-outlined">router</span>Connectivity'))
     parts.append(link('/marketplace', '<span class="nav-icon material-symbols-outlined">shopping_cart</span>Marketplace'))
     parts.append(link('/customization', '<span class="nav-icon material-symbols-outlined">tune</span>Customization'))
@@ -23981,6 +23988,22 @@ def _cluster_op_status(run_id, started=None, lines=3000):
     return {'state': state, 'result': line, 'log': log}
 
 
+# The menu's Nuthatch count: hosts down and services not OK that are neither acknowledged nor in
+# downtime (as the page's dots), red when any is critical. Not asked while the tab is hidden.
+_NUTHATCH_NAV_BADGE_JS = """<script>(function(){
+var b=document.getElementById('nh-nav-badge');if(!b)return;
+function todo(x){return !x.acknowledged&&!x.downtime;}
+function show(h){
+if(!h||!h.available){b.style.display='none';return;}
+if(h.error){b.style.display='inline-block';b.style.background='var(--red)';b.style.color='#fff';b.textContent='!';b.title='Nuthatch: '+h.error;return;}
+var bad=h.hosts.filter(function(x){return x.state!=='UP'&&todo(x);}).length+h.services.filter(function(x){return (x.state==='CRITICAL'||x.state==='UNKNOWN')&&todo(x);}).length;
+var warn=h.services.filter(function(x){return x.state==='WARNING'&&todo(x);}).length;
+if(!bad&&!warn){b.style.display='none';return;}
+b.style.display='inline-block';b.style.background=bad?'var(--red)':'var(--yellow)';b.style.color=bad?'#fff':'#111';
+b.textContent=bad+warn;b.title=bad+' critical, '+warn+' warnings';}
+function poll(){if(document.hidden)return;fetch('/api/cluster-monitoring/nuthatch/health',{credentials:'same-origin'}).then(function(r){return r.ok?r.json():null}).then(show).catch(function(){});}
+poll();setInterval(poll,60000);document.addEventListener('visibilitychange',function(){if(!document.hidden)poll();});})();</script>"""
+
 # The cluster's monitoring tools (cluster-ops.json "monitoring"): icons the bundled font has.
 _CLUSTER_MONITORING_ICONS = {'nuthatch': 'fact_check', 'grafana': 'visibility'}
 _CLUSTER_MONITORING_ABOUT = {
@@ -24020,6 +24043,22 @@ def cluster_monitoring_status(tool_id):
     return jsonify(_cluster_ops.monitoring_status(tool))
 
 
+@app.route('/api/cluster-monitoring/nuthatch/health')
+@login_required
+def cluster_monitoring_nuthatch_health():
+    """Every host's state and the services not OK, from Nuthatch's API with the console's
+    read-only token (cluster-ops.json monitoring[].api). Asked from here: the browser never sees
+    the token. {"available": false} when the deployment gave the console none."""
+    conf, err = _cluster_ops_conf_or_404()
+    if err:
+        return err
+    tool = _cluster_ops.monitoring_tool(conf, 'nuthatch')
+    if tool is None:
+        return jsonify({'error': 'No such monitoring tool on this host.'}), 404
+    return jsonify(_cluster_ops.cached(('nuthatch-health', tool['url']), 15,
+                                       lambda: _cluster_ops.nuthatch_health(tool)))
+
+
 @app.route('/cluster-ops')
 @login_required
 def cluster_ops_page():
@@ -24027,7 +24066,9 @@ def cluster_ops_page():
     conf = _cluster_ops.load()
     if conf is None:
         abort(404)
-    return render_template('cluster_ops.html', version=VERSION, cluster=conf['cluster'])
+    nh = _cluster_ops.monitoring_tool(conf, 'nuthatch')
+    return render_template('cluster_ops.html', version=VERSION, cluster=conf['cluster'],
+                           nuthatch_health=bool(nh and nh.get('api')))
 
 
 @app.route('/api/cluster-ops')
