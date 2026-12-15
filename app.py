@@ -24767,6 +24767,23 @@ def cluster_monitoring_nuthatch_health():
                                        lambda: _cluster_ops.nuthatch_health(tool)))
 
 
+@app.route('/api/cluster-monitoring/nuthatch/diagram')
+@login_required
+def cluster_monitoring_nuthatch_diagram():
+    """The TAK cluster diagram, drawn by Nuthatch in the states of what it shows, asked with the
+    console's read-only token (cluster-ops.json monitoring[].api). {"available": false} when the
+    deployment gave the console none, or Nuthatch has no such diagram. The page shows the SVG in a
+    sandboxed frame only."""
+    conf, err = _cluster_ops_conf_or_404()
+    if err:
+        return err
+    tool = _cluster_ops.monitoring_tool(conf, 'nuthatch')
+    if tool is None:
+        return jsonify({'error': 'No such monitoring tool on this host.'}), 404
+    return jsonify(_cluster_ops.cached(('nuthatch-diagram', tool['url']), 15,
+                                       lambda: _cluster_ops.nuthatch_diagram(tool)))
+
+
 @app.route('/cluster-ops')
 @login_required
 def cluster_ops_page():
