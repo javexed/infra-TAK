@@ -68,6 +68,16 @@ X-Authentik-Username, and sends the secret in secret_header: Caddy reads it from
 <caddy's home>/infratak-proxy-auth-<id>, a file the deployment writes (0400, caddy's) with the
 value the tool also has. Without Authentik the site is as without it, and the tool its own login.
 
+Nuthatch may also give the console a read-only API token, for the Problems list on its page,
+the state of each host on the Cluster operations page, and the count in the menu:
+
+    {"id": "nuthatch", ..., "api": {"url": "http://127.0.0.1:7780",
+                                    "token_file": "/etc/infratak/nuthatch-console.token"}}
+
+The token is one Nuthatch makes with Read-only ticked (it reads, and sends no command); the
+deployment writes it to token_file, root's, readable by the console's group, never by others.
+The console asks Nuthatch from the server; the browser never sees the token.
+
 And the cluster's web certificate, when the deployment has an operation that puts the
 certificate this console holds on every member's 8446:
 
@@ -90,6 +100,10 @@ import re
 import secrets
 import ssl
 import stat
+import threading
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 CONF = '/etc/infratak/cluster-ops.json'
@@ -110,6 +124,9 @@ SITE_UPSTREAM = re.compile(rf'https?://{UPSTREAM.pattern}')
 # The header a site's Authentik check sends the tool's secret in.
 SECRET_HEADER = re.compile(r'X-[A-Za-z0-9-]{1,60}')
 SHA256_HEX = re.compile(r'[0-9a-f]{64}')
+# Nuthatch's API: where the console's token is, and what a token looks like.
+TOKEN_FILE = re.compile(r'/etc/infratak/[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+TOKEN = re.compile(r'[A-Za-z0-9_.~+/=-]{8,200}')
 WEB_CERT_STATE = os.path.join(STATE, 'web-cert.json')
 
 
@@ -161,6 +178,9 @@ def load(path=CONF):
                 and HTTP_URL.fullmatch(str(t.get('url', ''))) and HTTP_URL.fullmatch(str(t.get('status', '')))):
             tools.append({'id': t['id'], 'label': str(t.get('label') or t['id']),
                           'url': t['url'], 'status': t['status'], 'site': _site(t.get('site'))})
+            api = _api(t.get('api')) if t['id'] == 'nuthatch' else None
+            if api:
+                tools[-1]['api'] = api
     return {'cluster': str(conf.get('cluster') or ''), 'operations': ops, 'monitoring': tools,
             'web_cert': _web_cert(conf.get('web_cert'), ops)}
 
@@ -187,6 +207,176 @@ def _site(site):
             return None
         out['authentik'] = {'secret_header': header}
     return out
+
+
+def _api(api):
+    """Nuthatch's "api" entry, if it is whole: an http(s) URL and a token file in /etc/infratak."""
+    if not isinstance(api, dict):
+        return None
+    url, token_file = str(api.get('url', '')).rstrip('/'), str(api.get('token_file', ''))
+    if not HTTP_URL.fullmatch(url) or not TOKEN_FILE.fullmatch(token_file) or '..' in token_file:
+        return None
+    return {'url': url, 'token_file': token_file}
+
+
+def _read_token(path):
+    """-> the token in a regular file owned by root that others can neither read nor write, or
+    None. The deployment makes it root's, 0640, in the console's group."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o027:
+            return None
+        with open(path, encoding='utf-8') as f:
+            token = f.read(512).strip()
+    except OSError:
+        return None
+    return token if TOKEN.fullmatch(token) else None
+
+
+# What the console asks Nuthatch for: every host (a cluster has few), and the services that are
+# not OK. Livestatus columns; groups are the deployment's roles (tak, database, loadbalancer...).
+_NH_HOSTS = {'table': 'hosts', 'columns': ['name', 'state', 'plugin_output', 'last_state_change',
+                                           'acknowledged', 'scheduled_downtime_depth', 'groups']}
+_NH_SERVICES = {'table': 'services', 'columns': ['host_name', 'description', 'state', 'plugin_output',
+                                                 'last_state_change', 'acknowledged',
+                                                 'scheduled_downtime_depth', 'host_groups'],
+                'headers': ['Filter: state != 0'],
+                'sort': [{'column': 'state', 'desc': True}], 'limit': 200}
+HOST_STATES = {0: 'UP', 1: 'DOWN', 2: 'UNREACHABLE'}
+SERVICE_STATES = {0: 'OK', 1: 'WARNING', 2: 'CRITICAL', 3: 'UNKNOWN'}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The token goes to the api URL only: a redirect is an error, not followed."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _loopback(url):
+    host = urllib.parse.urlsplit(url).hostname or ''
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == 'localhost'
+
+
+def _nh_open(api, req, timeout):
+    """Ask Nuthatch with the token. On this machine (the deployment's 127.0.0.1) its own
+    self-signed certificate is taken; anywhere else the certificate is checked."""
+    ctx = ssl.create_default_context()
+    if _loopback(api['url']):
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ctx)).open(req, timeout=timeout)
+
+
+def _nh_refused(e):
+    """What an HTTP error from Nuthatch says, with its own reason when it gives one."""
+    if e.code in (401, 403):
+        return 'Nuthatch refused the console\'s token'
+    if 300 <= e.code < 400:
+        return f'Nuthatch answered {e.code} (a redirect, not followed)'
+    try:
+        why = json.loads(e.read(4096).decode('utf-8', 'replace')).get('error')
+    except Exception:
+        why = None
+    return f'Nuthatch answered {e.code}' + (f': {_text(why, 200)}' if isinstance(why, str) and why else '')
+
+
+def _nh_error(e):
+    return str(getattr(e, 'reason', e))
+
+
+def _nh_query(api, token, query, timeout):
+    req = urllib.request.Request(api['url'] + '/api/v1/query', data=json.dumps(query).encode(),
+                                 method='POST', headers={'Authorization': f'Bearer {token}',
+                                                         'Content-Type': 'application/json'})
+    with _nh_open(api, req, timeout) as r:
+        answer = json.loads(r.read(4 << 20).decode('utf-8', 'replace'))
+    rows = answer.get('rows') if isinstance(answer, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError('not an answer from Nuthatch')
+    # A monitoring engine that did not answer: Nuthatch says so beside the rows it has.
+    errors = answer.get('errors')
+    if isinstance(errors, dict) and errors:
+        raise ValueError('Nuthatch\'s engine did not answer: '
+                         + '; '.join(f'{_text(k, 40)}: {_text(v, 120)}' for k, v in errors.items()))
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def _text(v, n=300):
+    return str(v if v is not None else '')[:n]
+
+
+def _num(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else 0
+
+
+# The deployment's host groups, one per role; a host in other groups too keeps its role.
+ROLES = ('tak', 'database', 'loadbalancer', 'other')
+_WORST = {'CRITICAL': 3, 'UNKNOWN': 2, 'WARNING': 1}
+
+
+def _role(groups):
+    if not isinstance(groups, list) or not groups:
+        return ''
+    return next((g for g in groups if g in ROLES), _text(groups[0], 40))
+
+
+def nuthatch_health(tool, timeout=6):
+    """-> {'available', 'error', 'hosts': [...], 'services': [...]} from Nuthatch's API with the
+    console's read-only token. hosts: every host; services: those not OK, worst first
+    (critical, unknown, warning). available is False when the deployment gave the console no
+    token (nothing to show). No hosts at all is an error, never "all well"."""
+    api = (tool or {}).get('api')
+    if not api:
+        return {'available': False, 'error': '', 'hosts': [], 'services': []}
+    token = _read_token(api['token_file'])
+    if token is None:
+        return {'available': True, 'error': f'no usable token in {api["token_file"]} (root\'s, 0640, the console\'s group)',
+                'hosts': [], 'services': []}
+    try:
+        hosts = _nh_query(api, token, _NH_HOSTS, timeout)
+        services = _nh_query(api, token, _NH_SERVICES, timeout)
+    except urllib.error.HTTPError as e:
+        return {'available': True, 'error': _nh_refused(e), 'hosts': [], 'services': []}
+    except Exception as e:  # unreachable, refused, timed out, not JSON, the engine down
+        return {'available': True, 'error': _nh_error(e), 'hosts': [], 'services': []}
+    if not hosts:
+        return {'available': True, 'error': 'Nuthatch shows the console\'s token no hosts',
+                'hosts': [], 'services': []}
+    out_hosts = sorted(({'name': _text(h.get('name'), 120), 'role': _role(h.get('groups')),
+                         'state': HOST_STATES.get(_num(h.get('state')), 'UNKNOWN'),
+                         'output': _text(h.get('plugin_output')), 'since': _num(h.get('last_state_change')),
+                         'acknowledged': bool(h.get('acknowledged')),
+                         'downtime': _num(h.get('scheduled_downtime_depth')) > 0} for h in hosts),
+                       key=lambda h: (h['role'], h['name']))
+    out_services = [{'host': _text(s.get('host_name'), 120), 'service': _text(s.get('description'), 120),
+                     'role': _role(s.get('host_groups')),
+                     'state': SERVICE_STATES.get(_num(s.get('state')), 'UNKNOWN'),
+                     'output': _text(s.get('plugin_output')), 'since': _num(s.get('last_state_change')),
+                     'acknowledged': bool(s.get('acknowledged')),
+                     'downtime': _num(s.get('scheduled_downtime_depth')) > 0} for s in services]
+    out_services.sort(key=lambda s: -_WORST.get(s['state'], 0))
+    return {'available': True, 'error': '', 'hosts': out_hosts, 'services': out_services}
+
+
+_cache = {}
+_cache_lock = threading.Lock()
+
+
+def cached(key, seconds, ask):
+    """ask(), or its answer from the last `seconds`: every open page polls, and one answer serves
+    them all for a while, so a Nuthatch that does not answer holds few of the console's threads."""
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and time.monotonic() - hit[0] < seconds:
+            return hit[1]
+    answer = ask()
+    with _cache_lock:
+        _cache[key] = (time.monotonic(), answer)
+    return answer
 
 
 def _web_cert(wc, ops):

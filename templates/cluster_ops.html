@@ -25,6 +25,10 @@
 .state{font-weight:600}.state.ok{color:var(--green)}.state.failed{color:var(--red)}.state.running{color:var(--yellow)}
 .log-box{background:#070a12;border:1px solid var(--border);border-radius:8px;padding:14px;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--text-dim);max-height:520px;overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .run-head{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-bottom:10px;font-size:13px}
+.hstrip{display:flex;flex-wrap:wrap;gap:8px}
+.hchip{display:inline-flex;align-items:center;gap:7px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:11px;font-family:'JetBrains Mono',monospace;color:var(--text-secondary)}
+.hdot{width:8px;height:8px;border-radius:50%;background:var(--green)}.hdot.warn{background:var(--yellow)}.hdot.failed{background:var(--red)}.hdot.down{background:var(--text-dim)}
+.hnote{font-size:12px;color:var(--text-dim);margin-top:10px}.hnote a{color:var(--cyan);text-decoration:none}
 .modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;display:none;align-items:center;justify-content:center}
 .modal-overlay.open{display:flex}
 .modal{background:var(--bg-card);border:1px solid var(--border);border-radius:14px;padding:26px;width:460px;max-width:92vw}
@@ -40,6 +44,14 @@
       (listed in <code>/etc/infratak/cluster-ops.json</code>); each runs on this host as <code>infratak-cluster-op@&lt;run&gt;</code>,
       one at a time, and its log stays in the journal.</p>
   </div>
+
+  {% if nuthatch_health %}
+  <div class="card" id="health-card">
+    <div class="card-title">Before you start: the cluster's hosts, from Nuthatch</div>
+    <div class="hstrip" id="health">Loading…</div>
+    <div class="hnote" id="health-note"></div>
+  </div>
+  {% endif %}
 
   <div class="card">
     <div class="card-title">Operations</div>
@@ -218,4 +230,41 @@ function poll() {
 
 load();
 </script>
+{% if nuthatch_health %}
+<script>
+(function () {
+  var CLS = {DOWN: 'failed', UNREACHABLE: 'down', WARNING: 'warn', CRITICAL: 'failed', UNKNOWN: 'down'};
+  var rank = {OK: 0, WARNING: 1, UNKNOWN: 2, CRITICAL: 3}, order = ['tak', 'database', 'loadbalancer', '', 'other'];
+  function roleAt(r) { var i = order.indexOf(r); return i < 0 ? order.length : i; }
+  function show(h) {
+    var box = document.getElementById('health'), note = document.getElementById('health-note');
+    box.textContent = '';
+    if (!h || !h.available) { document.getElementById('health-card').style.display = 'none'; return; }
+    if (h.error) { box.textContent = 'The console could not ask Nuthatch: ' + h.error; return; }
+    var worst = {}, bad = 0, warn = 0;
+    h.services.forEach(function (s) {
+      if (s.downtime || s.acknowledged) return;
+      if ((rank[s.state] || 0) > (rank[worst[s.host]] || 0)) worst[s.host] = s.state;
+    });
+    h.hosts.slice().sort(function (a, b) { return roleAt(a.role) - roleAt(b.role) || (a.name < b.name ? -1 : 1); }).forEach(function (x) {
+      var st = x.state !== 'UP' ? x.state : (worst[x.name] || 'OK'), cls = CLS[st] || '';
+      if (cls === 'failed' || cls === 'down') bad++; else if (cls === 'warn') warn++;
+      var c = document.createElement('span'); c.className = 'hchip';
+      c.title = st + (x.state !== 'UP' && x.output ? ': ' + x.output : '') + (x.downtime ? ' (in downtime)' : '');
+      var d = document.createElement('span'); d.className = 'hdot' + (cls ? ' ' + cls : ''); c.appendChild(d);
+      c.appendChild(document.createTextNode(x.name + (x.downtime ? ' · downtime' : '')));
+      box.appendChild(c);
+    });
+    note.textContent = '';
+    note.appendChild(document.createTextNode(bad ? bad + ' host(s) with critical problems. ' : warn ? warn + ' host(s) with warnings. ' : 'Every host up, every service OK. '));
+    var a = document.createElement('a'); a.href = '/cluster-monitoring/nuthatch'; a.textContent = 'Details'; note.appendChild(a);
+  }
+  function poll() {
+    fetch('/api/cluster-monitoring/nuthatch/health', {credentials: 'same-origin'})
+      .then(function (r) { return r.ok ? r.json() : null; }).then(show).catch(function () {});
+  }
+  poll(); setInterval(poll, 30000);
+})();
+</script>
+{% endif %}
 {% endblock %}

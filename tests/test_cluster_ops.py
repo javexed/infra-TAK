@@ -459,6 +459,7 @@ def test_a_menu_entry_for_each_tool_only_with_the_file():
     src = ast.get_source_segment(SRC, _function('render_sidebar'))
     block = src[src.index('if _cluster_ops.present():'):]
     assert re.search(r"for tool in \(_cluster_ops\.load\(\) or \{\}\)\.get\('monitoring', \[\]\):\n"
+                     r"(?:\s+#[^\n]*\n|\s+badge = [^\n]*\n(?:\s+[^\n]*\n)*?)*"
                      r"\s+parts\.append\(link\(f'/cluster-monitoring/\{tool\[\"id\"\]\}'", block)
     assert 'html.escape(tool["label"])' in block
 
