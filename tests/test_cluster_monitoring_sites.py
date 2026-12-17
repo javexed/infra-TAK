@@ -215,6 +215,16 @@ def test_with_authentik_the_check_then_the_secret_then_the_tool():
     assert lines[2] == '    route {' and lines[-3:] == ['    }', '}', '']
 
 
+def test_with_authentik_outsiders_are_refused_before_the_check():
+    # Caddy runs a route before a respond outside it: the 403 has to be the route's first line,
+    # or an address outside allowed_from gets the sign-in, and then the tool.
+    lines = _lines([dict(NUTHATCH, site=dict(SSO, allowed_from=['10.0.0.0/24']))],
+                   ak_up=AK, fa_app=lambda host: 'nuthatch')
+    assert lines[2:5] == ['    @outside not remote_ip 10.0.0.0/24', '    route {',
+                          '        respond @outside 403']
+    assert '    respond @outside 403' not in lines
+
+
 @pytest.mark.parametrize('fa_app', [None, lambda host: '', lambda host: 'grafana' if host.startswith('grafana') else ''])
 def test_no_check_until_authentik_has_the_application(fa_app):
     assert _lines([dict(NUTHATCH, site=SSO)], ak_up=AK, fa_app=fa_app) == _lines([dict(NUTHATCH, site=SITE)])
@@ -240,6 +250,23 @@ def test_caddy_accepts_the_sites(tmp_path):
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-800:]
 
+
+
+@pytest.mark.skipif(subprocess.run(['which', 'caddy'], capture_output=True).returncode != 0,
+                    reason='caddy is not installed')
+def test_caddy_refuses_outsiders_before_the_sign_in(tmp_path):
+    lines = _lines([dict(NUTHATCH, site=dict(SSO, allowed_from=['10.0.0.0/24']))],
+                   ak_up='127.0.0.1:9090', fa_app=lambda host: 'nuthatch')
+    f = tmp_path / 'Caddyfile'
+    f.write_text('\n'.join(lines) + '\n')
+    r = subprocess.run(['caddy', 'adapt', '--adapter', 'caddyfile', '--config', str(f)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-800:]
+    first = json.loads(r.stdout)['apps']['http']['servers']['srv0']['routes'][0]['handle'][0]['routes'][0]
+    # The site's first handler: the route, whose first step is the 403 for an outside address.
+    step = first['handle'][0]['routes'][0]
+    assert step['match'][0]['not'][0]['remote_ip']['ranges'] == ['10.0.0.0/24']
+    assert step['handle'][0] == {'handler': 'static_response', 'status_code': 403}
 
 # 4 -------------------------------------------------------------------------------------
 
