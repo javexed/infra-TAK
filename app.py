@@ -49946,14 +49946,19 @@ def _caddy_cluster_monitoring_site_lines(settings, ak_up='', fa_app=None):
         lines.append(f"{site['name']} {{")
         if site['allowed_from']:
             lines.append(f"    @outside not remote_ip {' '.join(site['allowed_from'])}")
-            lines.append(f"    respond @outside 403")
         sso = site.get('authentik') if ak_up else None
         app = fa_app(site['name']) if sso and fa_app else ''
         sso = sso if app else None
         pad = '    '
+        if site['allowed_from'] and not sso:
+            lines.append(f"    respond @outside 403")
         if sso:
             pad = '        '
             lines.append(f"    route {{")
+            # First in the route: Caddy runs a route before a respond outside it, so a 403 at
+            # the site level would come after the sign-in and the tool, and never be sent.
+            if site['allowed_from']:
+                lines.append(f"        respond @outside 403")
             for h in ('X-Authentik-Username', 'X-Authentik-Groups', 'X-Authentik-Email',
                       'X-Authentik-Name', 'X-Authentik-Uid', 'X-Authentik-Jwt', sso['secret_header']):
                 lines.append(f"        request_header -{h}")
