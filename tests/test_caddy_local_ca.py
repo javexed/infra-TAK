@@ -86,11 +86,11 @@ def _global(settings, acme=None):
 
 
 def test_the_local_ca_options():
-    lines = _global({'ssl_mode': 'internal', 'fqdn': 'tak-lab.home.arpa'}, acme=True)
+    lines = _global({'ssl_mode': 'internal', 'fqdn': 'tak.example.com'}, acme=True)
     assert lines[0] == '{' and lines[-2] == '}'
     assert '    local_certs' in lines and '    skip_install_trust' in lines
-    assert '            root_cn "infra-TAK local root CA (tak-lab.home.arpa)"' in lines
-    assert '            intermediate_cn "infra-TAK local intermediate CA (tak-lab.home.arpa)"' in lines
+    assert '            root_cn "infra-TAK local root CA (tak.example.com)"' in lines
+    assert '            intermediate_cn "infra-TAK local intermediate CA (tak.example.com)"' in lines
     assert not any('acme_ca' in ln for ln in lines)          # an ACME issuer has no say here
 
 
@@ -231,7 +231,7 @@ def _root_pem(tmp_path):
     key, crt = tmp_path / 'k.pem', tmp_path / 'c.pem'
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
                     '-nodes', '-keyout', str(key), '-out', str(crt), '-days', '3650',
-                    '-subj', '/CN=infra-TAK local root CA (tak-lab.home.arpa)'],
+                    '-subj', '/CN=infra-TAK local root CA (tak.example.com)'],
                    check=True, capture_output=True)
     return crt.read_text()
 
@@ -256,7 +256,7 @@ def test_the_roots_details(tmp_path):
     pem = _root_pem(tmp_path)
     info = _root_routes(pem, {'ssl_mode': 'internal'})['caddy_local_ca_info']()
     assert info['present'] and info['active']
-    assert 'infra-TAK local root CA (tak-lab.home.arpa)' in info['subject']
+    assert 'infra-TAK local root CA (tak.example.com)' in info['subject']
     assert re.fullmatch(r'([0-9A-F]{2}:){31}[0-9A-F]{2}', info['sha256'])
     assert info['not_after']
 
@@ -268,7 +268,7 @@ def test_no_root_yet():
     assert status == 404
 
 
-@pytest.mark.parametrize('fqdn,name', [('tak-lab.home.arpa', 'tak-lab.home.arpa-root-ca.crt'),
+@pytest.mark.parametrize('fqdn,name', [('tak.example.com', 'tak.example.com-root-ca.crt'),
                                        ('x"; evil', 'infratak-root-ca.crt'), ('', 'infratak-root-ca.crt')])
 def test_the_download_is_the_root_only(tmp_path, fqdn, name):
     pem = _root_pem(tmp_path)

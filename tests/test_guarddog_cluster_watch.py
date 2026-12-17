@@ -114,7 +114,7 @@ echo "2: br-tak    inet ${SELF-10.99.0.3}/24 brd 10.99.0.255 scope global br-tak
 '''
 
 LINKED = '0 0 10.99.0.3:41234 10.99.0.2:4222 users:(("java",pid=4242,fd=200))'
-UNLINKED = '0 0 192.168.1.23:8089 192.168.1.69:5555 users:(("java",pid=4242,fd=201))'
+UNLINKED = '0 0 192.0.2.23:8089 192.0.2.69:5555 users:(("java",pid=4242,fd=201))'
 
 
 @pytest.fixture
@@ -486,7 +486,7 @@ def test_ignite_unit_name_is_validated(box):
 
 SUB_FAIL = ('2026-12-06-20:17:33.576 [epollEventLoopGroup-4-5] WARN c.b.marti.service.SubmissionService - '
             'Remote exception adding subscription: Netty Dummy TCP Channel server on local port 8089 '
-            'client: /192.168.1.24:41974\n')
+            'client: /192.0.2.24:41974\n')
 
 
 def _messaging_log(box, text, mode='a'):

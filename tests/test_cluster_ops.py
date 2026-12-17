@@ -258,7 +258,7 @@ def test_recent_runs_newest_first(state):
      '2026-12-07T05:01:00+0000 w systemd[1]: infratak-cluster-op@0123456789abcdef.service: Failed.',
      'failed', 'RESULT failed: refused: x'),
     ('2026-12-07T05:01:00+0000 w infratak-cluster-op[7]: RESULT ok', 'ok', 'RESULT ok'),
-    ('TASK [Patch]\nok: [tak-lab-pg-2]', None, ''),
+    ('TASK [Patch]\nok: [pg-2]', None, ''),
     ('', None, ''),
 ])
 def test_the_result_is_the_runners_last_line(log, state_, line):
