@@ -38851,6 +38851,13 @@ def run_guarddog_deploy(alert_email, keep_off=False):
             rs = subprocess.run(_sudo_wrap(['systemctl', 'start', t]), capture_output=True, text=True, timeout=5)
             if rs.returncode != 0:
                 plog(f"⚠ systemctl start {t} failed (continuing): {rs.stderr or rs.stdout or 'unknown'}")
+        if 'takclusterguard.timer' in timers:
+            # A cluster member's timer drop-in is rewritten only by tak-cluster-watch.sh itself. One
+            # from before the OnActiveSec fix leaves the timer idle after a reboot, and a timer start
+            # does not run the service: run it once, so the drop-in is current and the timer counts
+            # from this run. Anywhere but a member the script exits at once.
+            subprocess.run(_sudo_wrap(['systemctl', 'start', '--no-block', 'takclusterguard.service']),
+                           capture_output=True, text=True, timeout=5)
         _guarddog_apply_diskio_timer(settings)
         _guarddog_sync_diskio_email_off_file(settings)
         if not keep_off:

@@ -1017,6 +1017,26 @@ def test_the_drop_in_keeps_a_trigger_that_fires_after_a_reboot(box, tmp_path):
     assert any(l.split('=')[0] in ('OnActiveSec', 'OnBootSec', 'OnStartupSec', 'OnCalendar') for l in after_reset)
 
 
+def test_a_deploy_runs_the_check_once_so_an_old_drop_in_is_replaced():
+    # A member that rebooted with the drop-in from before OnActiveSec never runs the check again,
+    # and only the check rewrites the drop-in; starting the timer does not run it (lab: host-1 idle
+    # for six days, through a Guard Dog redeploy).
+    import ast as _ast
+    app = (REPO / 'app.py').read_text()
+    fn = next(n for n in _ast.walk(_ast.parse(app))
+              if isinstance(n, _ast.FunctionDef) and n.name == 'run_guarddog_deploy')
+    src = _ast.get_source_segment(app, fn)
+    loop = src.index("for t in timers:")
+    run = src.index("['systemctl', 'start', '--no-block', 'takclusterguard.service']")
+    guard = src.rindex("if 'takclusterguard.timer' in timers:", 0, run)
+    assert loop < guard < run < src.index('_guarddog_apply_diskio_timer(settings)')
+    spec = importlib.util.spec_from_file_location('takwerx_broker_cluster_kick', REPO / 'broker' / 'takwerx_broker.py')
+    b = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b)
+    argv = ['systemctl', 'start', '--no-block', 'takclusterguard.service']
+    assert b._evaluate({'op': 'exec', 'argv': argv})[0] == 'ALLOW'
+
+
 def test_uninstall_and_the_broker_know_the_timer_drop_in():
     app = (REPO / 'app.py').read_text()
     assert "'/etc/systemd/system/takclusterguard.timer.d/cluster-member.conf'" in app
